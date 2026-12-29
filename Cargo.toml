@@ -1,0 +1,30 @@
+[package]
+name = "ullama"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+log = "0.4"
+notify = "*"
+ui = { path = "/srv/code/iso-hex-renderer/ulam/viewer/ui", features = ["text"] }
+ulam = { path = "/srv/code/iso-hex-renderer/ulam", features = ["full"] }
+viewer = { path = "/srv/code/iso-hex-renderer/ulam/viewer" }
+
+[patch."https://github.com/Matthias-Fauconneau/ui"]
+ui = { path = "/srv/code/iso-hex-renderer/ulam/viewer/ui" }
+
+[package.metadata.android]
+package = "io.github.matthias_fauconneau.ullama"
+apk_label = "Ullama"
+target_sdk_version = 34
+min_sdk_version = 24
+
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.vulkan.version"
+required = true
+version = 0x00401000
