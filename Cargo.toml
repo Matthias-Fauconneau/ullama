@@ -9,10 +9,16 @@ crate-type = ["cdylib"]
 [dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.14"
+base64 = "0.23"
+jni = "0.22"
 log = "0.4"
 notify = "*"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 ui = { path = "/srv/code/iso-hex-renderer/ulam/viewer/ui", features = ["text"] }
 ulam = { path = "/srv/code/iso-hex-renderer/ulam", features = ["full"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 viewer = { path = "/srv/code/iso-hex-renderer/ulam/viewer" }
 
 [patch."https://github.com/Matthias-Fauconneau/ui"]
@@ -24,7 +30,34 @@ apk_label = "Ullama"
 target_sdk_version = 34
 min_sdk_version = 24
 
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
 [[package.metadata.android.uses_feature]]
 name = "android.hardware.vulkan.version"
 required = true
 version = 0x00401000
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+data = [{ scheme = "ullama", host = "auth", path_prefix = "/openrouter" }]
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+data = [
+    { scheme = "content", mime_type = "*/*", path_pattern = ".*\\.ulam" },
+    { scheme = "content", mime_type = "*/*", path_pattern = ".*\\.glb" },
+    { scheme = "content", mime_type = "*/*", path_pattern = ".*\\.gltf" },
+    { scheme = "file", mime_type = "*/*", path_pattern = ".*\\.ulam" },
+    { scheme = "file", mime_type = "*/*", path_pattern = ".*\\.glb" },
+    { scheme = "file", mime_type = "*/*", path_pattern = ".*\\.gltf" },
+    { scheme = "content", mime_type = "model/gltf-binary" },
+    { scheme = "content", mime_type = "model/gltf+json" },
+]
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.SEND"]
+categories = ["android.intent.category.DEFAULT"]
+data = [{ mime_type = "text/plain" }]

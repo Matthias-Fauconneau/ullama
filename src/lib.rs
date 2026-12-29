@@ -9,7 +9,11 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use ui::{Commands, Context, Event, EventContext, ImageView, Result as UiResult, Widget, int2, size};
 use viewer::{LoadOptions, ViewerState, ViewerWidget, VulkanRenderer, cli, model};
 
+mod android_intent;
 mod code_overlay;
+mod openrouter;
+
+use android_intent::IncomingIntent;
 use code_overlay::CodeOverlay;
 
 const CUBE_GLTF: &[u8] =
@@ -18,12 +22,15 @@ const COMMON_ULAM: &str =
     include_str!("/srv/code/iso-hex-renderer/ulam/examples/common.ulam");
 const DNA_ULAM: &str = include_str!("/srv/code/iso-hex-renderer/ulam/examples/dna.ulam");
 
-enum CompileStatus {
-    Ready(PathBuf),
+enum BackgroundEvent {
+    GlbReady(PathBuf),
+    ScriptUpdated { source: String, path: PathBuf },
+    ApiKeyReady(String),
+    Status(String),
     Error(String),
 }
 
-fn write_embedded_files(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+fn write_embedded_files(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let dir = app
         .internal_data_path()
         .ok_or("Android internal data path is unavailable")?;
@@ -40,20 +47,20 @@ fn write_embedded_files(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf),
     let dna_path = dir.join("dna.ulam");
     std::fs::write(&dna_path, DNA_ULAM)?;
 
-    Ok((cube_path, common_path, dna_path))
+    Ok((dir, cube_path, common_path, dna_path))
 }
 
 fn compile_ulam_to_glb(
     common_path: &Path,
-    dna_path: &Path,
+    script_path: &Path,
     glb_path: &Path,
 ) -> Result<(), String> {
     use ulam::parser::Parser as _;
 
-    let source_map = ulam::load_modules(&[common_path.to_path_buf(), dna_path.to_path_buf()])?;
+    let source_map = ulam::load_modules(&[common_path.to_path_buf(), script_path.to_path_buf()])?;
     let (program, parse_errors) = ulam::parser().parse(source_map.combined()).into_output_errors();
     if !parse_errors.is_empty() {
-        return Err(format!("{} parse error(s) in dna.ulam", parse_errors.len()));
+        return Err(format!("{} parse error(s) in {}", parse_errors.len(), script_path.display()));
     }
     let program = program.ok_or_else(|| "parse returned no program".to_string())?;
 
@@ -69,6 +76,7 @@ fn compile_ulam_to_glb(
     };
     let result = env
         .invoke_entry("main", program.span, &[seed_arg])
+        .or_else(|_| env.invoke_entry("main", program.span, &[]))
         .map_err(|err| format!("eval failed: {err:?}"))?;
     let ulam::eval::Value::Surface(surface) = result else {
         return Err(format!("expected Surface, got {}", result.type_name()));
@@ -79,7 +87,8 @@ fn compile_ulam_to_glb(
         .map_err(|err| format!("glb export failed: {err}"))?;
     std::fs::rename(&tmp_path, glb_path).map_err(|err| format!("rename failed: {err}"))?;
     log::info!(
-        "JIT compiled dna.ulam -> {} ({} verts, {} tris)",
+        "JIT compiled {} -> {} ({} verts, {} tris)",
+        script_path.display(),
         glb_path.display(),
         surface.vertex_count(),
         surface.triangle_count()
@@ -87,10 +96,37 @@ fn compile_ulam_to_glb(
     Ok(())
 }
 
+fn spawn_jit_compile(
+    common_path: PathBuf,
+    script_path: PathBuf,
+    glb_path: PathBuf,
+    tx: mpsc::Sender<BackgroundEvent>,
+    trigger: std::os::fd::OwnedFd,
+) {
+    std::thread::spawn(move || {
+        let ev = match compile_ulam_to_glb(&common_path, &script_path, &glb_path) {
+            Ok(()) => BackgroundEvent::GlbReady(glb_path),
+            Err(err) => BackgroundEvent::Error(err),
+        };
+        let _ = tx.send(ev);
+        let _ = ui::trigger(&trigger);
+    });
+}
+
 struct UllamaWidget {
+    android_app: AndroidApp,
+    data_dir: PathBuf,
+    common_path: PathBuf,
+    script_path: PathBuf,
     viewer: ViewerWidget,
     overlay: Option<CodeOverlay>,
-    compile_rx: mpsc::Receiver<CompileStatus>,
+    bg_tx: mpsc::Sender<BackgroundEvent>,
+    bg_rx: mpsc::Receiver<BackgroundEvent>,
+    trigger: std::os::fd::OwnedFd,
+    api_key: Option<String>,
+    prompt: String,
+    prompt_focused: bool,
+    llm_busy: bool,
     status: String,
     open_progress: f32,
     target_open: f32,
@@ -105,6 +141,215 @@ struct UllamaWidget {
     code_swipe_start: Option<int2>,
 }
 
+impl UllamaWidget {
+    fn start_openrouter_oauth(&mut self) {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(err) => {
+                self.status = format!("ERR: callback bind failed: {err}");
+                return;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                self.status = format!("ERR: callback addr failed: {err}");
+                return;
+            }
+        };
+        match openrouter::generate_pkce_challenge() {
+            Ok(pkce) => {
+                let url = openrouter::build_auth_url(port, &pkce.challenge);
+                if let Err(err) = android_intent::open_url_in_browser(&self.android_app, &url) {
+                    self.status = format!("ERR: {err}");
+                    return;
+                }
+                let tx = self.bg_tx.clone();
+                let Ok(trigger) = self.trigger.try_clone() else {
+                    return;
+                };
+                let dir = self.data_dir.clone();
+                let verifier = pkce.verifier;
+                std::thread::spawn(move || {
+                    match openrouter::wait_for_oauth_callback(listener)
+                        .and_then(|code| openrouter::exchange_code(&code, &verifier))
+                    {
+                        Ok(key) => {
+                            if let Err(err) = openrouter::save_api_key(&dir, &key) {
+                                let _ = tx.send(BackgroundEvent::Error(err));
+                            } else {
+                                let _ = tx.send(BackgroundEvent::ApiKeyReady(key));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BackgroundEvent::Error(err));
+                        }
+                    }
+                    let _ = ui::trigger(&trigger);
+                });
+                self.status = "Authorize OpenRouter in browser...".to_string();
+            }
+            Err(err) => self.status = format!("ERR: {err}"),
+        }
+    }
+
+    fn handle_incoming_intent(&mut self, intent: IncomingIntent) -> bool {
+        match intent {
+            IncomingIntent::OpenRouterCode(code) => {
+                if let Ok(verifier) = openrouter::take_pkce_verifier(&self.data_dir) {
+                    let tx = self.bg_tx.clone();
+                    let Ok(trigger_clone) = self.trigger.try_clone() else {
+                        return false;
+                    };
+                    let dir = self.data_dir.clone();
+                    self.status = "Finishing OpenRouter sign-in...".to_string();
+                    std::thread::spawn(move || {
+                        match openrouter::exchange_code(&code, &verifier) {
+                            Ok(key) => {
+                                if let Err(err) = openrouter::save_api_key(&dir, &key) {
+                                    let _ = tx.send(BackgroundEvent::Error(err));
+                                } else {
+                                    let _ = tx.send(BackgroundEvent::ApiKeyReady(key));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BackgroundEvent::Error(err));
+                            }
+                        }
+                        let _ = ui::trigger(&trigger_clone);
+                    });
+                    return true;
+                }
+            }
+            IncomingIntent::File { name, bytes } => {
+                let lower = name.to_ascii_lowercase();
+                let dest = self.data_dir.join(&name);
+                if std::fs::write(&dest, &bytes).is_ok() {
+                    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                        let _ = self.bg_tx.send(BackgroundEvent::GlbReady(dest));
+                        let _ = ui::trigger(&self.trigger);
+                        self.status = format!("Loading {name}...");
+                        return true;
+                    } else if let Ok(text) = String::from_utf8(bytes) {
+                        self.script_path = dest.clone();
+                        let spans = ulam::highlight::highlight_to_spans(&text);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_source(text, spans);
+                        }
+                        if let Ok(trigger_clone) = self.trigger.try_clone() {
+                            spawn_jit_compile(
+                                self.common_path.clone(),
+                                dest,
+                                self.script_path.with_extension("glb"),
+                                self.bg_tx.clone(),
+                                trigger_clone,
+                            );
+                        }
+                        self.status = format!("JIT compiling {name}...");
+                        return true;
+                    }
+                }
+            }
+            IncomingIntent::SharedText(text) => {
+                let trimmed = text.trim();
+                if trimmed.starts_with("sk-or-") && !trimmed.contains('\n') {
+                    match openrouter::save_api_key(&self.data_dir, trimmed) {
+                        Ok(()) => {
+                            self.api_key = Some(trimmed.to_string());
+                            self.status = "OpenRouter key saved!".to_string();
+                        }
+                        Err(err) => {
+                            self.status = format!("ERR: {err}");
+                        }
+                    }
+                    return true;
+                }
+                let dest = self.data_dir.join("shared.ulam");
+                if std::fs::write(&dest, &text).is_ok() {
+                    self.script_path = dest.clone();
+                    let spans = ulam::highlight::highlight_to_spans(&text);
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_source(text, spans);
+                    }
+                    if let Ok(trigger_clone) = self.trigger.try_clone() {
+                        spawn_jit_compile(
+                            self.common_path.clone(),
+                            dest,
+                            self.script_path.with_extension("glb"),
+                            self.bg_tx.clone(),
+                            trigger_clone,
+                        );
+                    }
+                    self.status = "JIT compiling shared.ulam...".to_string();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn submit_prompt(&mut self) {
+        let prompt = self.prompt.trim().to_string();
+        if prompt.is_empty() || self.llm_busy {
+            return;
+        }
+        let Some(api_key) = self.api_key.clone() else {
+            self.start_openrouter_oauth();
+            return;
+        };
+        let Some(current_source) = self.overlay.as_ref().map(|o| o.source().to_string()) else {
+            return;
+        };
+        self.llm_busy = true;
+        self.prompt.clear();
+        self.prompt_focused = false;
+        ui::hide_soft_input(true);
+        self.status = format!("Asking {}...", openrouter::PRIMARY_MODEL);
+
+        let tx = self.bg_tx.clone();
+        let Ok(trigger) = self.trigger.try_clone() else {
+            self.llm_busy = false;
+            return;
+        };
+        let common_path = self.common_path.clone();
+        let script_path = self.script_path.clone();
+        let glb_path = script_path.with_extension("glb");
+
+        std::thread::spawn(move || {
+            match openrouter::edit_ulam_model(&api_key, &current_source, &prompt) {
+                Ok((new_source, used_model)) => {
+                    if let Err(err) = std::fs::write(&script_path, &new_source) {
+                        let _ = tx.send(BackgroundEvent::Error(format!("write failed: {err}")));
+                        let _ = ui::trigger(&trigger);
+                        return;
+                    }
+                    let _ = tx.send(BackgroundEvent::ScriptUpdated {
+                        source: new_source,
+                        path: script_path.clone(),
+                    });
+                    let _ = tx.send(BackgroundEvent::Status(format!(
+                        "JIT compiling ({used_model})..."
+                    )));
+                    let _ = ui::trigger(&trigger);
+
+                    match compile_ulam_to_glb(&common_path, &script_path, &glb_path) {
+                        Ok(()) => {
+                            let _ = tx.send(BackgroundEvent::GlbReady(glb_path));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BackgroundEvent::Error(err));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(BackgroundEvent::Error(err));
+                }
+            }
+            let _ = ui::trigger(&trigger);
+        });
+    }
+}
+
 impl Widget for UllamaWidget {
     fn paint(
         &mut self,
@@ -114,7 +359,8 @@ impl Widget for UllamaWidget {
         size: size,
         offset: int2,
     ) -> UiResult {
-        self.viewer.paint(context, commands, target.clone(), size, offset)?;
+        self.viewer
+            .paint(context, commands, target.clone(), size, offset)?;
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.paint(
                 context,
@@ -124,6 +370,9 @@ impl Widget for UllamaWidget {
                 self.open_progress,
                 self.scroll_y,
                 &self.status,
+                &self.prompt,
+                self.api_key.is_some(),
+                self.prompt_focused,
             )?;
         }
         Ok(())
@@ -144,7 +393,7 @@ impl Widget for UllamaWidget {
                 let now = Instant::now();
                 let dt = self
                     .last_anim_time
-                    .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32().min(0.05));
+                    .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32());
                 self.last_anim_time = Some(now);
                 let factor = 1.0 - (-dt * 16.0).exp();
                 self.open_progress += (self.target_open - self.open_progress) * factor;
@@ -158,10 +407,16 @@ impl Widget for UllamaWidget {
             }
         }
 
+        if let Event::Stale = event
+            && let Some(intent) = android_intent::consume_incoming_intent(&self.android_app)
+        {
+            need_paint |= self.handle_incoming_intent(intent);
+        }
+
         if let Event::Trigger = event {
-            while let Ok(msg) = self.compile_rx.try_recv() {
+            while let Ok(msg) = self.bg_rx.try_recv() {
                 match msg {
-                    CompileStatus::Ready(glb_path) => {
+                    BackgroundEvent::GlbReady(glb_path) => {
                         let options = cli::parse([glb_path.clone().into_os_string()])?;
                         let load_options = LoadOptions::from(&options);
                         let loaded = model::load_model(&glb_path, &load_options)
@@ -180,11 +435,30 @@ impl Widget for UllamaWidget {
                             let _ = w.watch(&glb_path, RecursiveMode::NonRecursive);
                         }
                         self.viewer = ViewerWidget::new(renderer, state, glb_path, rx, watcher);
+                        self.llm_busy = false;
                         self.status.clear();
                         need_paint = true;
                     }
-                    CompileStatus::Error(err) => {
-                        log::error!("dna.ulam compile error: {err}");
+                    BackgroundEvent::ScriptUpdated { source, path } => {
+                        self.script_path = path;
+                        let spans = ulam::highlight::highlight_to_spans(&source);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_source(source, spans);
+                        }
+                        need_paint = true;
+                    }
+                    BackgroundEvent::ApiKeyReady(key) => {
+                        self.api_key = Some(key);
+                        self.status = "OpenRouter connected!".to_string();
+                        need_paint = true;
+                    }
+                    BackgroundEvent::Status(msg) => {
+                        self.status = msg;
+                        need_paint = true;
+                    }
+                    BackgroundEvent::Error(err) => {
+                        log::error!("ullama background error: {err}");
+                        self.llm_busy = false;
                         self.status = format!("ERR: {err}");
                         need_paint = true;
                     }
@@ -193,15 +467,55 @@ impl Widget for UllamaWidget {
         }
 
         let is_open = self.open_progress > 0.5;
+        if let Event::Key(ch) = event
+            && self.prompt_focused
+        {
+            match ch {
+                '\n' => {
+                    self.submit_prompt();
+                    return Ok(true);
+                }
+                '⌫' => {
+                    self.prompt.pop();
+                    return Ok(true);
+                }
+                '⎋' => {
+                    self.prompt_focused = false;
+                    ui::hide_soft_input(true);
+                    return Ok(true);
+                }
+                c if !c.is_control() => {
+                    self.prompt.push(*c);
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+
         if let Event::Button {
             position,
             button: 0,
             state,
         } = event
         {
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_prompt_hit(size, self.open_progress, position.x, position.y)
+            {
+                if self.api_key.is_none() {
+                    self.start_openrouter_oauth();
+                } else {
+                    self.prompt_focused = true;
+                    ui::show_soft_input(true);
+                }
+                return Ok(true);
+            }
+
             if let Some(overlay) = self.overlay.as_ref() {
                 let near_right_edge = !is_open && position.x >= size.x as i32 - 80;
-                let on_handle = overlay.is_handle_hit(size, self.open_progress, position.x, position.y);
+                let on_handle =
+                    overlay.is_handle_hit(size, self.open_progress, position.x, position.y);
                 if *state != 0 && (on_handle || near_right_edge) {
                     self.dragging_handle = true;
                     self.drag_start_x = position.x;
@@ -214,16 +528,24 @@ impl Widget for UllamaWidget {
             if self.dragging_handle && *state == 0 {
                 self.dragging_handle = false;
                 if !self.drag_moved {
-                    // Tap on handle toggles open/closed.
                     self.target_open = if self.target_open < 0.5 { 1.0 } else { 0.0 };
                 } else {
                     self.target_open = if self.open_progress > 0.35 { 1.0 } else { 0.0 };
+                }
+                if self.target_open < 0.5 {
+                    self.prompt_focused = false;
+                    ui::hide_soft_input(true);
                 }
                 self.last_anim_time = Some(Instant::now());
                 return Ok(true);
             }
             if is_open {
                 if *state != 0 {
+                    if self.prompt_focused {
+                        self.prompt_focused = false;
+                        ui::hide_soft_input(true);
+                        need_paint = true;
+                    }
                     self.dragging_code = true;
                     self.last_touch_y = position.y;
                     self.code_swipe_start = Some(*position);
@@ -265,6 +587,8 @@ impl Widget for UllamaWidget {
                     && (position.x - start.x).abs() > (position.y - start.y).abs() * 2
                 {
                     self.target_open = 0.0;
+                    self.prompt_focused = false;
+                    ui::hide_soft_input(true);
                     self.dragging_code = false;
                     self.code_swipe_start = None;
                     self.last_anim_time = Some(Instant::now());
@@ -272,10 +596,7 @@ impl Widget for UllamaWidget {
                 }
                 let dy = position.y - self.last_touch_y;
                 self.last_touch_y = position.y;
-                let max_scroll = self
-                    .overlay
-                    .as_ref()
-                    .map_or(0, |o| o.max_scroll_y(size.y));
+                let max_scroll = self.overlay.as_ref().map_or(0, |o| o.max_scroll_y(size.y));
                 self.scroll_y = (self.scroll_y - dy).clamp(0, max_scroll);
                 return Ok(true);
             }
@@ -301,16 +622,84 @@ fn android_main(app: AndroidApp) {
 }
 
 fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
-    let (cube_path, common_path, dna_path) = write_embedded_files(&app)?;
-    let glb_path = dna_path.with_extension("glb");
-    let options = cli::parse([cube_path.clone().into_os_string()])?;
+    let (data_dir, cube_path, common_path, mut script_path) = write_embedded_files(&app)?;
+    let mut initial_model_path = cube_path.clone();
+    let mut initial_source = DNA_ULAM.to_string();
+    let mut should_jit_initial = true;
+    let mut initial_status = "JIT compiling dna.ulam...".to_string();
 
     let trigger = ui::new_trigger()?;
     let trigger_for_watch = trigger.try_clone()?;
-    let trigger_for_jit = trigger.try_clone()?;
+    let trigger_for_bg = trigger.try_clone()?;
+    let trigger_for_widget = trigger.try_clone()?;
+    let (bg_tx, bg_rx) = mpsc::channel();
+
+    let mut api_key = openrouter::load_api_key(&data_dir);
+
+    if let Some(intent) = android_intent::consume_incoming_intent(&app) {
+        match intent {
+            IncomingIntent::OpenRouterCode(code) => {
+                if let Ok(verifier) = openrouter::take_pkce_verifier(&data_dir) {
+                    let tx = bg_tx.clone();
+                    let trigger_clone = trigger_for_bg.try_clone()?;
+                    let dir = data_dir.clone();
+                    initial_status = "Finishing OpenRouter sign-in...".to_string();
+                    std::thread::spawn(move || {
+                        match openrouter::exchange_code(&code, &verifier) {
+                            Ok(key) => {
+                                if let Err(err) = openrouter::save_api_key(&dir, &key) {
+                                    let _ = tx.send(BackgroundEvent::Error(err));
+                                } else {
+                                    let _ = tx.send(BackgroundEvent::ApiKeyReady(key));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(BackgroundEvent::Error(err));
+                            }
+                        }
+                        let _ = ui::trigger(&trigger_clone);
+                    });
+                    api_key = None;
+                }
+            }
+            IncomingIntent::File { name, bytes } => {
+                let lower = name.to_ascii_lowercase();
+                let dest = data_dir.join(&name);
+                if std::fs::write(&dest, &bytes).is_ok() {
+                    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+                        initial_model_path = dest;
+                        should_jit_initial = false;
+                        initial_status = format!("Loaded {name}");
+                    } else if let Ok(text) = String::from_utf8(bytes) {
+                        script_path = dest;
+                        initial_source = text;
+                        initial_status = format!("JIT compiling {name}...");
+                    }
+                }
+            }
+            IncomingIntent::SharedText(text) => {
+                let trimmed = text.trim();
+                if trimmed.starts_with("sk-or-") && !trimmed.contains('\n') {
+                    if openrouter::save_api_key(&data_dir, trimmed).is_ok() {
+                        api_key = Some(trimmed.to_string());
+                        initial_status = "OpenRouter key saved!".to_string();
+                    }
+                } else {
+                    let dest = data_dir.join("shared.ulam");
+                    if std::fs::write(&dest, &text).is_ok() {
+                        script_path = dest;
+                        initial_source = text;
+                        initial_status = "JIT compiling shared.ulam...".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let options = cli::parse([initial_model_path.clone().into_os_string()])?;
 
     let (watch_tx, watch_rx) = mpsc::channel();
-    let watch_path = cube_path.clone();
+    let watch_path = initial_model_path.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res
             && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
@@ -324,27 +713,28 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
         let _ = w.watch(&watch_path, RecursiveMode::NonRecursive);
     }
 
-    let (compile_tx, compile_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let status = match compile_ulam_to_glb(&common_path, &dna_path, &glb_path) {
-            Ok(()) => CompileStatus::Ready(glb_path),
-            Err(err) => CompileStatus::Error(err),
-        };
-        let _ = compile_tx.send(status);
-        let _ = ui::trigger(&trigger_for_jit);
-    });
+    if should_jit_initial {
+        spawn_jit_compile(
+            common_path.clone(),
+            script_path.clone(),
+            script_path.with_extension("glb"),
+            bg_tx.clone(),
+            trigger_for_bg,
+        );
+    }
 
-    let highlighted_spans = ulam::highlight::highlight_to_spans(DNA_ULAM);
-    let overlay = Some(CodeOverlay::new(DNA_ULAM, highlighted_spans));
+    let highlighted_spans = ulam::highlight::highlight_to_spans(&initial_source);
+    let overlay = Some(CodeOverlay::new(initial_source, highlighted_spans));
 
-    let title = "ullama - dna.ulam".to_string();
+    let app_for_widget = app.clone();
+    let title = "ullama".to_string();
     ui::run_android_with_trigger(
         app,
         trigger,
         &title,
         Box::new(move |context, commands| {
             let load_options = LoadOptions::from(&options);
-            let loaded = model::load_model(&cube_path, &load_options)
+            let loaded = model::load_model(&initial_model_path, &load_options)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             let state = ViewerState::new(
                 options,
@@ -352,12 +742,23 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 loaded.selected_parts.clone(),
             );
             let renderer = VulkanRenderer::new(context, commands, loaded)?;
-            let viewer_widget = ViewerWidget::new(renderer, state, cube_path, watch_rx, watcher);
+            let viewer_widget =
+                ViewerWidget::new(renderer, state, initial_model_path, watch_rx, watcher);
             Ok(Box::new(UllamaWidget {
+                android_app: app_for_widget,
+                data_dir,
+                common_path,
+                script_path,
                 viewer: viewer_widget,
                 overlay,
-                compile_rx,
-                status: "JIT compiling dna.ulam...".to_string(),
+                bg_tx,
+                bg_rx,
+                trigger: trigger_for_widget,
+                api_key,
+                prompt: String::new(),
+                prompt_focused: false,
+                llm_busy: false,
+                status: initial_status,
                 open_progress: 0.0,
                 target_open: 0.0,
                 last_anim_time: None,
