@@ -16,11 +16,9 @@ mod openrouter;
 use android_intent::IncomingIntent;
 use code_overlay::CodeOverlay;
 
-const CUBE_GLTF: &[u8] =
-    include_bytes!("/srv/code/iso-hex-renderer/ulam/viewer/examples/cube.gltf");
-const COMMON_ULAM: &str =
-    include_str!("/srv/code/iso-hex-renderer/ulam/examples/common.ulam");
-const DNA_ULAM: &str = include_str!("/srv/code/iso-hex-renderer/ulam/examples/dna.ulam");
+const CUBE_GLTF: &[u8] = include_bytes!("examples/cube.gltf");
+const COMMON_ULAM: &str = include_str!("examples/common.ulam");
+const DNA_ULAM: &str = include_str!("examples/dna.ulam");
 
 const NEW_MODEL_TEMPLATE: &str = r#"#!/usr/bin/env -S ulam common.ulam model.ulam
 // New procedural ulam model

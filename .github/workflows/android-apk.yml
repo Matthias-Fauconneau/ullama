@@ -1,0 +1,115 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 11076708
+          build-tools: 34.0.0
+          platforms: android-34
+          ndk: 27.2.12479018
+
+      - name: Install Rust nightly + Android target
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk
+
+      - name: Generate debug signing keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkey \
+            -v \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build signed APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          CLASSES_DIR="target/java-classes"
+          DEX_DIR="target/java-dex"
+          APK="target/debug/apk/ullama.apk"
+          ALIGNED_APK="target/debug/apk/ullama-aligned.apk"
+          KEYSTORE="$HOME/.android/debug.keystore"
+
+          mkdir -p "$CLASSES_DIR" "$DEX_DIR" target/debug/apk
+          rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/*
+
+          # 1. Compile the Java activity -> .class
+          javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
+            java/io/github/matthias_fauconneau/ullama/UllamaActivity.java
+
+          # 2. Dex the classes -> classes.dex
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
+            $(find "$CLASSES_DIR" -name '*.class')
+
+          # 3. Build the Rust cdylib into an APK (placeholder classes.dex)
+          cargo apk build --target aarch64-linux-android
+
+          # 4. Swap in our real classes.dex
+          python3 - "$APK" "$DEX_DIR/classes.dex" <<'PY'
+          import sys, zipfile, os
+          apk_path, dex_path = sys.argv[1], sys.argv[2]
+          with open(dex_path, "rb") as f:
+              dex_bytes = f.read()
+          tmp = apk_path + ".tmp"
+          with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
+              for item in zin.infolist():
+                  if item.filename == "classes.dex" or item.filename.startswith("META-INF/"):
+                      continue
+                  zout.writestr(item, zin.read(item.filename))
+              zout.writestr("classes.dex", dex_bytes, compress_type=zipfile.ZIP_DEFLATED)
+          os.replace(tmp, apk_path)
+          PY
+
+          # 5. Zipalign
+          rm -f "$ALIGNED_APK"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$APK" "$ALIGNED_APK"
+          mv "$ALIGNED_APK" "$APK"
+
+          # 6. Sign with the debug keystore
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            "$APK"
+
+          echo "APK ready: $APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ullama-apk
+          path: target/debug/apk/ullama.apk
+          retention-days: 30
