@@ -4,7 +4,6 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const CALLBACK_URL: &str = "ullama://auth/openrouter";
 pub const PRIMARY_MODEL: &str = "particle-1:free";
 pub const FALLBACK_MODEL: &str = "openrouter/free";
 
@@ -84,11 +83,6 @@ pub fn wait_for_oauth_callback(listener: std::net::TcpListener) -> Result<String
     let _ = stream.flush();
 
     code.ok_or_else(|| "OAuth callback did not contain a `code` parameter".to_string())
-}
-
-pub fn save_pkce_verifier(dir: &Path, verifier: &str) -> Result<(), String> {
-    std::fs::write(dir.join(PKCE_VERIFIER_FILENAME), verifier)
-        .map_err(|err| format!("failed to save PKCE verifier: {err}"))
 }
 
 pub fn take_pkce_verifier(dir: &Path) -> Result<String, String> {

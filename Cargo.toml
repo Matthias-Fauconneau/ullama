@@ -38,6 +38,12 @@ name = "android.hardware.vulkan.version"
 required = true
 version = 0x00401000
 
+[package.metadata.android.application]
+has_code = true
+
+[package.metadata.android.application.activity]
+name = "io.github.matthias_fauconneau.ullama.UllamaActivity"
+
 [[package.metadata.android.application.activity.intent_filter]]
 actions = ["android.intent.action.VIEW"]
 categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]

@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::Instant,
 };
 
@@ -22,10 +22,86 @@ const COMMON_ULAM: &str =
     include_str!("/srv/code/iso-hex-renderer/ulam/examples/common.ulam");
 const DNA_ULAM: &str = include_str!("/srv/code/iso-hex-renderer/ulam/examples/dna.ulam");
 
+const NEW_MODEL_TEMPLATE: &str = r#"#!/usr/bin/env -S ulam common.ulam model.ulam
+// New procedural ulam model
+
+fn main(seed: int) -> Surface {
+    gridmesh(res_u: 32, res_v: 16, field: fn(u: float, v: float) -> Vertex {
+        theta = u * 2.0 * pi;
+        phi = v * pi;
+        sp = sin(phi);
+        (
+            position: v3(sp * cos(theta), cos(phi), sp * sin(theta)),
+            color: rgb(0.24, 0.56, 0.88),
+        )
+    }) |> material(roughness: 0.35, metallic: 0.1)
+}
+"#;
+
+static JNI_BRIDGE: OnceLock<(Mutex<mpsc::Sender<BackgroundEvent>>, std::os::fd::OwnedFd)> =
+    OnceLock::new();
+
+fn send_from_jni(event: BackgroundEvent) {
+    if let Some((tx, trigger)) = JNI_BRIDGE.get() {
+        if let Ok(tx) = tx.lock() {
+            let _ = tx.send(event);
+        }
+        let _ = ui::trigger(trigger);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnPromptText(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    text: jni::objects::JString<'_>,
+) {
+    let _ = env.with_env(|_| -> jni::errors::Result<()> {
+        send_from_jni(BackgroundEvent::PromptText(text.to_string()));
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnPromptSubmit(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    text: jni::objects::JString<'_>,
+) {
+    let _ = env.with_env(|_| -> jni::errors::Result<()> {
+        send_from_jni(BackgroundEvent::PromptSubmit(text.to_string()));
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnSpeechResult(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    text: jni::objects::JString<'_>,
+) {
+    let _ = env.with_env(|_| -> jni::errors::Result<()> {
+        send_from_jni(BackgroundEvent::SpeechResult(text.to_string()));
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnSpeechCancel(
+    _env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+) {
+    send_from_jni(BackgroundEvent::SpeechCancel);
+}
+
 enum BackgroundEvent {
     GlbReady(PathBuf),
     ScriptUpdated { source: String, path: PathBuf },
     ApiKeyReady(String),
+    PromptText(String),
+    PromptSubmit(String),
+    SpeechResult(String),
+    SpeechCancel,
     Status(String),
     Error(String),
 }
@@ -303,7 +379,7 @@ impl UllamaWidget {
         self.llm_busy = true;
         self.prompt.clear();
         self.prompt_focused = false;
-        ui::hide_soft_input(true);
+        android_intent::hide_prompt_keyboard(&self.android_app);
         self.status = format!("Asking {}...", openrouter::PRIMARY_MODEL);
 
         let tx = self.bg_tx.clone();
@@ -452,6 +528,29 @@ impl Widget for UllamaWidget {
                         self.status = "OpenRouter connected!".to_string();
                         need_paint = true;
                     }
+                    BackgroundEvent::PromptText(text) => {
+                        self.prompt = text;
+                        need_paint = true;
+                    }
+                    BackgroundEvent::PromptSubmit(text) => {
+                        self.prompt = text;
+                        self.prompt_focused = false;
+                        self.submit_prompt();
+                        need_paint = true;
+                    }
+                    BackgroundEvent::SpeechResult(text) => {
+                        self.prompt = text;
+                        self.prompt_focused = true;
+                        self.status = "Voice captured — press Enter or edit".to_string();
+                        android_intent::show_prompt_keyboard(&self.android_app, &self.prompt);
+                        need_paint = true;
+                    }
+                    BackgroundEvent::SpeechCancel => {
+                        if self.status == "Listening..." {
+                            self.status.clear();
+                            need_paint = true;
+                        }
+                    }
                     BackgroundEvent::Status(msg) => {
                         self.status = msg;
                         need_paint = true;
@@ -481,7 +580,7 @@ impl Widget for UllamaWidget {
                 }
                 '⎋' => {
                     self.prompt_focused = false;
-                    ui::hide_soft_input(true);
+                    android_intent::hide_prompt_keyboard(&self.android_app);
                     return Ok(true);
                 }
                 c if !c.is_control() => {
@@ -501,13 +600,59 @@ impl Widget for UllamaWidget {
             if is_open
                 && *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_new_hit(size, self.open_progress, position.x, position.y)
+            {
+                let new_path = self.data_dir.join("model.ulam");
+                if std::fs::write(&new_path, NEW_MODEL_TEMPLATE).is_ok() {
+                    self.script_path = new_path.clone();
+                    let source = NEW_MODEL_TEMPLATE.to_string();
+                    let spans = ulam::highlight::highlight_to_spans(&source);
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_source(source, spans);
+                    }
+                    self.scroll_y = 0;
+                    self.prompt.clear();
+                    self.status = "New model — JIT compiling starter sphere...".to_string();
+                    if let Ok(trigger_clone) = self.trigger.try_clone() {
+                        spawn_jit_compile(
+                            self.common_path.clone(),
+                            new_path.clone(),
+                            new_path.with_extension("glb"),
+                            self.bg_tx.clone(),
+                            trigger_clone,
+                        );
+                    }
+                }
+                return Ok(true);
+            }
+
+            if is_open
+                && *state != 0
+                && self.api_key.is_some()
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_mic_hit(size, self.open_progress, position.x, position.y)
+            {
+                if let Err(err) = android_intent::start_speech_recognition(
+                    &self.android_app,
+                    "Describe the ulam edit",
+                ) {
+                    self.status = format!("Speech unavailable: {err}");
+                } else {
+                    self.status = "Listening...".to_string();
+                }
+                return Ok(true);
+            }
+
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_prompt_hit(size, self.open_progress, position.x, position.y)
             {
                 if self.api_key.is_none() {
                     self.start_openrouter_oauth();
                 } else {
                     self.prompt_focused = true;
-                    ui::show_soft_input(true);
+                    android_intent::show_prompt_keyboard(&self.android_app, &self.prompt);
                 }
                 return Ok(true);
             }
@@ -534,7 +679,7 @@ impl Widget for UllamaWidget {
                 }
                 if self.target_open < 0.5 {
                     self.prompt_focused = false;
-                    ui::hide_soft_input(true);
+                    android_intent::hide_prompt_keyboard(&self.android_app);
                 }
                 self.last_anim_time = Some(Instant::now());
                 return Ok(true);
@@ -543,7 +688,7 @@ impl Widget for UllamaWidget {
                 if *state != 0 {
                     if self.prompt_focused {
                         self.prompt_focused = false;
-                        ui::hide_soft_input(true);
+                        android_intent::hide_prompt_keyboard(&self.android_app);
                         need_paint = true;
                     }
                     self.dragging_code = true;
@@ -588,7 +733,7 @@ impl Widget for UllamaWidget {
                 {
                     self.target_open = 0.0;
                     self.prompt_focused = false;
-                    ui::hide_soft_input(true);
+                    android_intent::hide_prompt_keyboard(&self.android_app);
                     self.dragging_code = false;
                     self.code_swipe_start = None;
                     self.last_anim_time = Some(Instant::now());
@@ -632,7 +777,9 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let trigger_for_watch = trigger.try_clone()?;
     let trigger_for_bg = trigger.try_clone()?;
     let trigger_for_widget = trigger.try_clone()?;
+    let trigger_for_jni = trigger.try_clone()?;
     let (bg_tx, bg_rx) = mpsc::channel();
+    let _ = JNI_BRIDGE.set((Mutex::new(bg_tx.clone()), trigger_for_jni));
 
     let mut api_key = openrouter::load_api_key(&data_dir);
 
@@ -724,7 +871,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let highlighted_spans = ulam::highlight::highlight_to_spans(&initial_source);
-    let overlay = Some(CodeOverlay::new(initial_source, highlighted_spans));
+    let overlay = Some(CodeOverlay::new(initial_source, highlighted_spans, true));
 
     let app_for_widget = app.clone();
     let title = "ullama".to_string();

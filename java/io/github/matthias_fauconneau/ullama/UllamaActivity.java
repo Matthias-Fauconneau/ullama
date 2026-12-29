@@ -1,0 +1,198 @@
+package io.github.matthias_fauconneau.ullama;
+
+import android.app.NativeActivity;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.speech.RecognizerIntent;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.Log;
+import android.view.KeyEvent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import java.util.ArrayList;
+
+public class UllamaActivity extends NativeActivity
+    implements TextWatcher, TextView.OnEditorActionListener, Runnable {
+    public static final int SPEECH_REQUEST_CODE = 1001;
+    public static final String ACTION_SPEECH_RESULT =
+        "io.github.matthias_fauconneau.ullama.SPEECH_RESULT";
+
+    private EditText hiddenInput;
+    private boolean updatingText = false;
+    private int pendingAction = 0; // 0 = hide kb, 1 = show kb, 2 = start speech
+    private String pendingText = "";
+
+    static {
+        System.loadLibrary("ullama");
+    }
+
+    private static native void nativeOnPromptText(String text);
+    private static native void nativeOnPromptSubmit(String text);
+    private static native void nativeOnSpeechResult(String text);
+    private static native void nativeOnSpeechCancel();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        hiddenInput = new EditText(this);
+        hiddenInput.setInputType(
+            InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+        );
+        hiddenInput.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        hiddenInput.setAlpha(0.0f);
+        hiddenInput.setFocusable(true);
+        hiddenInput.setFocusableInTouchMode(true);
+        hiddenInput.setBackground(null);
+        hiddenInput.addTextChangedListener(this);
+        hiddenInput.setOnEditorActionListener(this);
+
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(1, 1);
+        addContentView(hiddenInput, params);
+    }
+
+    @Override
+    public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+    @Override
+    public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+    @Override
+    public void afterTextChanged(Editable s) {
+        if (!updatingText) {
+            nativeOnPromptText(s.toString());
+        }
+    }
+
+    @Override
+    public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+        boolean isEnter = event != null
+            && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+            && event.getAction() == KeyEvent.ACTION_DOWN;
+        if (actionId == EditorInfo.IME_ACTION_SEND
+            || actionId == EditorInfo.IME_ACTION_DONE
+            || isEnter) {
+            String text = hiddenInput.getText().toString();
+            hidePromptKeyboard();
+            updatingText = true;
+            hiddenInput.setText("");
+            updatingText = false;
+            nativeOnPromptSubmit(text);
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public void run() {
+        if (pendingAction == 2) {
+            try {
+                Intent callbackIntent = new Intent(this, UllamaActivity.class);
+                callbackIntent.setAction(ACTION_SPEECH_RESULT);
+                callbackIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                );
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE;
+                PendingIntent pending =
+                    PendingIntent.getActivity(this, SPEECH_REQUEST_CODE, callbackIntent, flags);
+
+                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                intent.putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                );
+                intent.putExtra(RecognizerIntent.EXTRA_PROMPT, pendingText);
+                intent.putExtra(RecognizerIntent.EXTRA_RESULTS_PENDINGINTENT, pending);
+                intent.putExtra(
+                    RecognizerIntent.EXTRA_RESULTS_PENDINGINTENT_BUNDLE,
+                    new Bundle()
+                );
+                startActivityForResult(intent, SPEECH_REQUEST_CODE);
+            } catch (Exception e) {
+                Log.e("ullama", "Failed to start speech recognition", e);
+                nativeOnSpeechCancel();
+            }
+            return;
+        }
+
+        InputMethodManager imm =
+            (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (pendingAction == 1) {
+            updatingText = true;
+            hiddenInput.setText(pendingText);
+            hiddenInput.setSelection(pendingText.length());
+            updatingText = false;
+            hiddenInput.requestFocus();
+            if (imm != null) {
+                imm.showSoftInput(hiddenInput, InputMethodManager.SHOW_IMPLICIT);
+            }
+        } else {
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(hiddenInput.getWindowToken(), 0);
+            }
+            hiddenInput.clearFocus();
+        }
+    }
+
+    public void showPromptKeyboard(String initialText) {
+        pendingAction = 1;
+        pendingText = initialText;
+        runOnUiThread(this);
+    }
+
+    public void hidePromptKeyboard() {
+        pendingAction = 0;
+        runOnUiThread(this);
+    }
+
+    public void launchSpeechRecognition(String prompt) {
+        pendingAction = 2;
+        pendingText = prompt;
+        runOnUiThread(this);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        Log.i("ullama", "onNewIntent action=" + (intent != null ? intent.getAction() : "null"));
+        if (intent != null && ACTION_SPEECH_RESULT.equals(intent.getAction())) {
+            ArrayList<String> results =
+                intent.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            Log.i("ullama", "onNewIntent speech EXTRA_RESULTS=" + results);
+            if (results != null && !results.isEmpty()) {
+                nativeOnSpeechResult(results.get(0));
+            } else {
+                nativeOnSpeechCancel();
+            }
+            return;
+        }
+        setIntent(intent);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        Log.i("ullama", "onActivityResult req=" + requestCode + " res=" + resultCode + " data=" + data);
+        if (requestCode == SPEECH_REQUEST_CODE) {
+            if (resultCode == RESULT_OK && data != null) {
+                ArrayList<String> results =
+                    data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                Log.i("ullama", "speech EXTRA_RESULTS=" + results);
+                if (results != null && !results.isEmpty()) {
+                    nativeOnSpeechResult(results.get(0));
+                    return;
+                }
+            }
+            nativeOnSpeechCancel();
+        }
+    }
+}

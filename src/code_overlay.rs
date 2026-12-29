@@ -51,10 +51,13 @@ pub struct CodeOverlay {
     line_height_px: i32,
     handle_width: i32,
     prompt_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
+    mic_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
+    new_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
+    speech_available: bool,
 }
 
 impl CodeOverlay {
-    pub fn new(source: String, spans: Vec<HighlightSpan>) -> Self {
+    pub fn new(source: String, spans: Vec<HighlightSpan>, speech_available: bool) -> Self {
         let line_count = source.lines().count() as i32;
         Self {
             source,
@@ -72,6 +75,9 @@ impl CodeOverlay {
             line_height_px: 28,
             handle_width: 48,
             prompt_rect: [0, 0, 0, 0],
+            mic_rect: [0, 0, 0, 0],
+            new_rect: [0, 0, 0, 0],
+            speech_available,
         }
     }
 
@@ -109,6 +115,30 @@ impl CodeOverlay {
             && local_x <= self.prompt_rect[2] + pad
             && y >= self.prompt_rect[1] - pad
             && y <= self.prompt_rect[3] + pad
+    }
+
+    pub fn is_mic_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if self.mic_rect[2] <= self.mic_rect[0] {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let pad = 20;
+        local_x >= self.mic_rect[0] - pad
+            && local_x <= self.mic_rect[2] + pad
+            && y >= self.mic_rect[1] - pad
+            && y <= self.mic_rect[3] + pad
+    }
+
+    pub fn is_new_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if self.new_rect[2] <= self.new_rect[0] {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let pad = 20;
+        local_x >= self.new_rect[0] - pad
+            && local_x <= self.new_rect[2] + pad
+            && y >= self.new_rect[1] - pad
+            && y <= self.new_rect[3] + pad
     }
 
     pub fn panel_offset_x(&self, view_size: size, open_progress: f32) -> f32 {
@@ -262,15 +292,66 @@ impl CodeOverlay {
             },
         );
 
+        // Top-right "+ New" pill button below status bar.
+        let approx_char_w = (target_pixel_height as i32 * 3) / 5;
+        let new_label = "+ New";
+        let new_text_w = new_label.len() as i32 * approx_char_w;
+        let new_w = new_text_w + 56;
+        let new_h = (target_pixel_height as i32 * 2 + 4).clamp(60, 84);
+        let nx1 = view_size.x as i32 - 28;
+        let nx0 = (nx1 - new_w).max(text_left);
+        let ny0 = top_inset;
+        let ny1 = ny0 + new_h;
+        self.new_rect = [nx0, ny0, nx1, ny1];
+        fill_rounded_rect(
+            &mut img.as_mut(),
+            nx0,
+            ny0 + 4,
+            nx1,
+            ny1 + 4,
+            new_h / 2,
+            rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 80,
+            },
+        );
+        fill_rounded_rect(
+            &mut img.as_mut(),
+            nx0,
+            ny0,
+            nx1,
+            ny1,
+            new_h / 2,
+            rgba8 {
+                r: 42,
+                g: 54,
+                b: 72,
+                a: 240,
+            },
+        );
+        let cap_center_fix = scale.iceil(font[0].ascender() as i32) / 2;
+        let mut new_view = text::text(new_label);
+        new_view.paint(
+            img.as_mut(),
+            view_size,
+            scale,
+            xy {
+                x: (nx0 + (new_w - new_text_w) / 2) / scale,
+                y: (ny0 + new_h / 2 - cap_center_fix - (line_height_px - target_pixel_height as i32) / 2) / scale,
+            },
+        );
+
         // Bottom prompt bar / Material 3 pill button comfortably above Android's navigation bar.
         let bar_h = (target_pixel_height as i32 * 2 + 24).clamp(76, 108);
         let py1 = view_size.y as i32 - bottom_inset;
         let py0 = (py1 - bar_h).max(top_inset);
         let radius = bar_h / 2;
+        let pill_text_y = (py0 + bar_h / 2 - cap_center_fix - (line_height_px - target_pixel_height as i32) / 2) / scale;
 
         if !has_key {
             let display_text = "Connect OpenRouter";
-            let approx_char_w = (target_pixel_height as i32 * 3) / 5;
             let text_w = display_text.len() as i32 * approx_char_w;
             let pill_w = (text_w + 88).min(view_size.x as i32 - text_left - 28);
             let px0 = text_left + ((view_size.x as i32 - text_left - 28) - pill_w) / 2;
@@ -307,6 +388,7 @@ impl CodeOverlay {
                     a: 250,
                 },
             );
+            self.mic_rect = [0, 0, 0, 0];
             let mut prompt_view = text::text(display_text);
             prompt_view.paint(
                 img.as_mut(),
@@ -314,13 +396,17 @@ impl CodeOverlay {
                 scale,
                 xy {
                     x: (px0 + (pill_w - text_w) / 2) / scale,
-                    y: (py0 + (bar_h - line_height_px) / 2) / scale,
+                    y: pill_text_y,
                 },
             );
         } else {
+            let right_edge = (view_size.x as i32 - 28).max(text_left + bar_h + 16);
+            let mx1 = right_edge;
+            let mx0 = mx1 - bar_h;
             let px0 = text_left;
-            let px1 = (view_size.x as i32 - 28).max(px0 + 1);
+            let px1 = (mx0 - 16).max(px0 + 1);
             self.prompt_rect = [px0, py0, px1, py1];
+            self.mic_rect = [mx0, py0, mx1, py1];
 
             let bg = if prompt_focused {
                 rgba8 {
@@ -366,10 +452,43 @@ impl CodeOverlay {
                 view_size,
                 scale,
                 xy {
-                    x: (px0 + 32) / scale,
-                    y: (py0 + (bar_h - line_height_px) / 2) / scale,
+                    x: (px0 + 36) / scale,
+                    y: pill_text_y,
                 },
             );
+
+            // Circular Material mic button to the right of the prompt bar.
+            let mic_bg = if self.speech_available {
+                rgba8 {
+                    r: 56,
+                    g: 132,
+                    b: 244,
+                    a: 250,
+                }
+            } else {
+                rgba8 {
+                    r: 58,
+                    g: 66,
+                    b: 80,
+                    a: 215,
+                }
+            };
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                mx0,
+                py0 + 4,
+                mx1,
+                py1 + 4,
+                radius,
+                rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 90,
+                },
+            );
+            fill_rounded_rect(&mut img.as_mut(), mx0, py0, mx1, py1, radius, mic_bg);
+            draw_mic_icon(&mut img.as_mut(), (mx0 + mx1) / 2, (py0 + py1) / 2, bar_h / 2);
         }
 
         // Optional status line right above the prompt bar.
@@ -427,6 +546,71 @@ fn fill_rect(target: &mut Image<&mut [rgba8]>, x0: i32, y0: i32, x1: i32, y1: i3
         let row = y * stride;
         for x in x0..x1 {
             target.data[row + x] = color;
+        }
+    }
+}
+
+/// Renders a crisp anti-aliased Material-style microphone icon using a 24x24 unit grid.
+fn draw_mic_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
+    let fg = [255.0f32, 255.0, 255.0];
+    let s = (r as f32) * 0.055; // maps 24x24 Material icon box nicely inside button
+    let w = target.size.x as i32;
+    let h = target.size.y as i32;
+    let x0 = (cx - r).clamp(0, w);
+    let x1 = (cx + r).clamp(0, w);
+    let y0 = (cy - r).clamp(0, h);
+    let y1 = (cy + r).clamp(0, h);
+    let stride = target.stride as usize;
+
+    let blend = |dst: &mut rgba8, alpha: f32| {
+        if alpha <= 0.0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let dst_a = dst.a as f32 / 255.0;
+        let out_a = a + dst_a * inv;
+        if out_a > 0.0 {
+            dst.r = ((fg[0] * a + dst.r as f32 * dst_a * inv) / out_a) as u8;
+            dst.g = ((fg[1] * a + dst.g as f32 * dst_a * inv) / out_a) as u8;
+            dst.b = ((fg[2] * a + dst.b as f32 * dst_a * inv) / out_a) as u8;
+            dst.a = (out_a * 255.0) as u8;
+        }
+    };
+
+    for y in y0..y1 {
+        let py = (y - cy) as f32 / s; // in roughly [-12, 12]
+        let row = (y as usize) * stride;
+        for x in x0..x1 {
+            let px = (x - cx) as f32 / s;
+            let apx = px.abs();
+
+            // 1. Capsule body: centered at (0, -2.5), half-width 2.7, half-height 5.5 -> SDF
+            let cap_y = (py + 2.5).clamp(-3.0, 3.0);
+            let d_capsule = (apx * apx + (py + 2.5 - cap_y).powi(2)).sqrt() - 2.6;
+
+            // 2. U-shaped cradle arc: radius 5.3, centered at (0, -0.5), py >= -0.5, stroke 1.7
+            let arc_cy = -0.5;
+            let d_arc = if py >= arc_cy {
+                ((apx * apx + (py - arc_cy).powi(2)).sqrt() - 5.2).abs() - 0.85
+            } else {
+                let dy = py - arc_cy;
+                ((apx - 5.2).powi(2) + dy * dy).sqrt() - 0.85
+            };
+
+            // 3. Vertical stem: x in [-0.85, 0.85], y in [4.7, 8.2]
+            let stem_y = py.clamp(4.7, 8.2);
+            let d_stem = (apx * apx + (py - stem_y).powi(2)).sqrt() - 0.85;
+
+            // 4. Rounded base bar: y = 8.4, half-width 3.6, stroke 1.7
+            let base_x = apx.min(3.5);
+            let d_base = ((apx - base_x).powi(2) + (py - 8.4).powi(2)).sqrt() - 0.85;
+
+            let d = d_capsule.min(d_arc).min(d_stem).min(d_base);
+            let cov = (0.5 - d * s).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend(&mut target.data[row + x as usize], cov);
+            }
         }
     }
 }

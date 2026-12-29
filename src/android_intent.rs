@@ -188,7 +188,7 @@ fn read_intent<'local>(
             }
             let mut chunk = vec![0i8; n as usize];
             let arr = unsafe { JByteArray::from_raw(env, buf.as_raw()) };
-            env.get_byte_array_region(&arr, 0, &mut chunk)?;
+            arr.get_region(env, 0, &mut chunk)?;
             let _ = arr.into_raw();
             bytes.extend(chunk.into_iter().map(|b| b as u8));
         }
@@ -212,4 +212,52 @@ fn clear_intent<'local>(
         &[JValue::Object(&empty)],
     )?;
     Ok(())
+}
+
+pub const SPEECH_REQUEST_CODE: i32 = 1001;
+
+pub fn show_prompt_keyboard(app: &AndroidApp, initial_text: &str) {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let jtext = env.new_string(initial_text)?;
+        let _ = env.call_method(
+            &activity,
+            jni_str!("showPromptKeyboard"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&jtext)],
+        )?;
+        let _ = activity.into_raw();
+        Ok(())
+    });
+}
+
+pub fn hide_prompt_keyboard(app: &AndroidApp) {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let _ = env.call_method(&activity, jni_str!("hidePromptKeyboard"), jni_sig!("()V"), &[]);
+        let _ = activity.into_raw();
+        Ok(())
+    });
+}
+
+pub fn start_speech_recognition(app: &AndroidApp, prompt: &str) -> Result<(), String> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let jprompt = env.new_string(prompt)?;
+        let _ = env.call_method(
+            &activity,
+            jni_str!("launchSpeechRecognition"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&jprompt)],
+        )?;
+        let _ = activity.into_raw();
+        Ok(())
+    })
+    .map_err(|err| format!("failed to start speech recognition: {err}"))
 }
