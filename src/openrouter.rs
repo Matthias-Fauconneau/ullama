@@ -393,15 +393,39 @@ Preserve `fn main(seed: int) -> Surface` and all valid helper functions.";
         ],
     };
 
-    let response: ChatResponse = ureq::post("https://openrouter.ai/api/v1/chat/completions")
+    let response = match ureq::post("https://openrouter.ai/api/v1/chat/completions")
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Content-Type", "application/json")
         .set("HTTP-Referer", "https://github.com/Matthias-Fauconneau/ullama")
         .set("X-Title", "ullama")
         .send_json(payload)
-        .map_err(|err| format!("OpenRouter request failed: {err}"))?
-        .into_json()
-        .map_err(|err| format!("invalid OpenRouter response: {err}"))?;
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => {
+            let raw_body = response.into_string().unwrap_or_default();
+            let summary = truncate_for_display(&raw_body, MAX_ERROR_BODY_CHARS);
+            let message = if summary.is_empty() {
+                format!("OpenRouter request failed: HTTP {status}")
+            } else {
+                format!("OpenRouter request failed: HTTP {status}: {summary}")
+            };
+            log::error!("{message}");
+            return Err(message);
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            let message = format!(
+                "OpenRouter request failed: transport {:?}: {transport}",
+                transport.kind()
+            );
+            log::error!("{message}");
+            return Err(message);
+        }
+    };
+    let response: ChatResponse = response.into_json().map_err(|err| {
+        let message = format!("invalid OpenRouter response: {err}");
+        log::error!("{message}");
+        message
+    })?;
 
     let used_model = response
         .model
