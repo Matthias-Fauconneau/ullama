@@ -1,19 +1,8 @@
 use std::path::Path;
-use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ureq::Agent;
-
-/// Build an HTTP agent using native TLS (Android's BoringSSL, no ring/clang needed).
-fn http_agent() -> Result<Agent, String> {
-    let connector = native_tls::TlsConnector::new()
-        .map_err(|e| format!("failed to create TLS connector: {e}"))?;
-    Ok(Agent::builder()
-        .tls_connector(Arc::new(connector))
-        .build())
-}
 
 pub const PRIMARY_MODEL: &str = "particle-1:free";
 pub const FALLBACK_MODEL: &str = "openrouter/free";
@@ -138,9 +127,7 @@ pub fn exchange_code(code: &str, code_verifier: &str) -> Result<String, String> 
         code_verifier,
         code_challenge_method: "S256",
     };
-    let agent = http_agent()?;
-    let response: KeyExchangeResponse = agent
-        .post("https://openrouter.ai/api/v1/auth/keys")
+    let response: KeyExchangeResponse = ureq::post("https://openrouter.ai/api/v1/auth/keys")
         .set("Content-Type", "application/json")
         .send_json(payload)
         .map_err(|err| format!("OpenRouter key exchange failed: {err}"))?
@@ -206,9 +193,7 @@ Preserve `fn main(seed: int) -> Surface` and all valid helper functions.";
         ],
     };
 
-    let agent = http_agent()?;
-    let response: ChatResponse = agent
-        .post("https://openrouter.ai/api/v1/chat/completions")
+    let response: ChatResponse = ureq::post("https://openrouter.ai/api/v1/chat/completions")
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Content-Type", "application/json")
         .set("HTTP-Referer", "https://github.com/Matthias-Fauconneau/ullama")
