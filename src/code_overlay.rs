@@ -45,6 +45,7 @@ pub struct CodeOverlay {
     cached_prompt: String,
     cached_has_key: bool,
     cached_prompt_focused: bool,
+    cached_ime_height_px: i32,
     dirty: bool,
     cached_image: Option<Image<Box<[rgba8]>>>,
     gpu_pass: Option<OverlayPass>,
@@ -70,6 +71,7 @@ impl CodeOverlay {
             cached_prompt: String::new(),
             cached_has_key: false,
             cached_prompt_focused: false,
+            cached_ime_height_px: 0,
             dirty: true,
             cached_image: None,
             gpu_pass: None,
@@ -178,6 +180,7 @@ impl CodeOverlay {
         prompt: &str,
         has_key: bool,
         prompt_focused: bool,
+        ime_height_px: i32,
     ) -> UiResult {
         let need_rebuild = self.dirty
             || self.cached_image.is_none()
@@ -186,10 +189,19 @@ impl CodeOverlay {
             || self.cached_status != status
             || self.cached_prompt != prompt
             || self.cached_has_key != has_key
-            || self.cached_prompt_focused != prompt_focused;
+            || self.cached_prompt_focused != prompt_focused
+            || self.cached_ime_height_px != ime_height_px;
 
         if need_rebuild {
-            self.rebuild_image(view_size, scroll_y, status, prompt, has_key, prompt_focused);
+            self.rebuild_image(
+                view_size,
+                scroll_y,
+                status,
+                prompt,
+                has_key,
+                prompt_focused,
+                ime_height_px,
+            );
             if self.gpu_pass.is_none() {
                 self.gpu_pass = Some(OverlayPass::new(context)?);
             }
@@ -206,6 +218,7 @@ impl CodeOverlay {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rebuild_image(
         &mut self,
         view_size: size,
@@ -214,6 +227,7 @@ impl CodeOverlay {
         prompt: &str,
         has_key: bool,
         prompt_focused: bool,
+        ime_height_px: i32,
     ) {
         let font = text::default_font();
         let target_pixel_height = (view_size.y / 38).clamp(18, 34);
@@ -374,10 +388,32 @@ impl CodeOverlay {
         let cap_center_fix = scale.iceil(font[0].ascender() as i32) / 2;
 
         // Bottom prompt bar / Material 3 pill button comfortably above Android's navigation bar.
+        // When the keyboard is open (prompt_focused), expand the prompt box to fill the space
+        // above the keyboard with multi-line wrapped text to encourage verbose prompting.
         let bar_h = (target_pixel_height as i32 * 2 + 24).clamp(76, 108);
-        let py1 = view_size.y as i32 - bottom_inset;
-        let py0 = (py1 - bar_h).max(top_inset);
-        let radius = bar_h / 2;
+        let keyboard_offset = if prompt_focused {
+            if ime_height_px > 0 {
+                ime_height_px + 20
+            } else {
+                // Fallback before the first WindowInsets callback arrives.
+                (view_size.y as i32 * 45) / 100
+            }
+        } else {
+            bottom_inset
+        };
+        let py1 = (view_size.y as i32 - keyboard_offset).max(top_inset + bar_h + 24);
+        let py0 = if prompt_focused && has_key {
+            (ny1 + 24).min(py1 - bar_h)
+        } else {
+            (py1 - bar_h).max(top_inset)
+        };
+        let radius = if prompt_focused && has_key {
+            32
+        } else {
+            bar_h / 2
+        };
+        let button_y0 = py1 - bar_h;
+        let button_y1 = py1;
         let pill_text_y = (py0 + bar_h / 2 - cap_center_fix - (line_height_px - target_pixel_height as i32) / 2) / scale;
 
         if !has_key {
@@ -439,14 +475,14 @@ impl CodeOverlay {
             let px0 = text_left;
             let px1 = (cx0 - 16).max(px0 + 1);
             self.prompt_rect = [px0, py0, px1, py1];
-            self.camera_rect = [cx0, py0, cx1, py1];
-            self.mic_rect = [mx0, py0, mx1, py1];
+            self.camera_rect = [cx0, button_y0, cx1, button_y1];
+            self.mic_rect = [mx0, button_y0, mx1, button_y1];
 
             let bg = if prompt_focused {
                 rgba8 {
-                    r: 36,
-                    g: 50,
-                    b: 72,
+                    r: 28,
+                    g: 38,
+                    b: 54,
                     a: 248,
                 }
             } else {
@@ -460,7 +496,7 @@ impl CodeOverlay {
             let display_text = if prompt.is_empty() && !prompt_focused {
                 "Tap to prompt OpenRouter to edit this ulam model...".to_string()
             } else if prompt_focused {
-                format!("> {prompt}|")
+                format!("{prompt}|")
             } else {
                 format!("> {prompt}")
             };
@@ -480,25 +516,44 @@ impl CodeOverlay {
                 },
             );
             fill_rounded_rect(&mut img.as_mut(), px0, py0, px1, py1, radius, bg);
-            let mut prompt_view = text::text(&display_text);
-            prompt_view.paint(
-                img.as_mut(),
-                view_size,
-                scale,
-                xy {
-                    x: (px0 + 36) / scale,
-                    y: pill_text_y,
-                },
-            );
+            if prompt_focused {
+                let inner_pad = 36;
+                let max_chars = (((px1 - px0) - inner_pad * 2) / approx_char_w.max(1)).max(12) as usize;
+                let wrapped = wrap_text_lines(&display_text, max_chars);
+                let max_lines = (((py1 - py0) - inner_pad * 2) / line_height_px.max(1)).max(1) as usize;
+                let start = wrapped.len().saturating_sub(max_lines);
+                let visible = wrapped[start..].join("\n");
+                let mut prompt_view = text::text(&visible);
+                prompt_view.paint(
+                    img.as_mut(),
+                    view_size,
+                    scale,
+                    xy {
+                        x: (px0 + inner_pad) / scale,
+                        y: (py0 + inner_pad) / scale,
+                    },
+                );
+            } else {
+                let mut prompt_view = text::text(&display_text);
+                prompt_view.paint(
+                    img.as_mut(),
+                    view_size,
+                    scale,
+                    xy {
+                        x: (px0 + 36) / scale,
+                        y: pill_text_y,
+                    },
+                );
+            }
 
             // Circular Material camera button to the left of the mic button.
             fill_rounded_rect(
                 &mut img.as_mut(),
                 cx0,
-                py0 + 4,
+                button_y0 + 4,
                 cx1,
-                py1 + 4,
-                radius,
+                button_y1 + 4,
+                bar_h / 2,
                 rgba8 {
                     r: 0,
                     g: 0,
@@ -509,10 +564,10 @@ impl CodeOverlay {
             fill_rounded_rect(
                 &mut img.as_mut(),
                 cx0,
-                py0,
+                button_y0,
                 cx1,
-                py1,
-                radius,
+                button_y1,
+                bar_h / 2,
                 rgba8 {
                     r: 46,
                     g: 125,
@@ -521,7 +576,7 @@ impl CodeOverlay {
                 },
             );
             let cam_cx = (cx0 + cx1) / 2;
-            let cam_cy = (py0 + py1) / 2 + 2;
+            let cam_cy = (button_y0 + button_y1) / 2 + 2;
             let body_hw = (bar_h / 4).max(16);
             let body_hh = (bar_h / 6).max(11);
             let icon_white = rgba8 {
@@ -597,10 +652,10 @@ impl CodeOverlay {
             fill_rounded_rect(
                 &mut img.as_mut(),
                 mx0,
-                py0 + 4,
+                button_y0 + 4,
                 mx1,
-                py1 + 4,
-                radius,
+                button_y1 + 4,
+                bar_h / 2,
                 rgba8 {
                     r: 0,
                     g: 0,
@@ -608,8 +663,8 @@ impl CodeOverlay {
                     a: 90,
                 },
             );
-            fill_rounded_rect(&mut img.as_mut(), mx0, py0, mx1, py1, radius, mic_bg);
-            draw_mic_icon(&mut img.as_mut(), (mx0 + mx1) / 2, (py0 + py1) / 2, bar_h / 2);
+            fill_rounded_rect(&mut img.as_mut(), mx0, button_y0, mx1, button_y1, bar_h / 2, mic_bg);
+            draw_mic_icon(&mut img.as_mut(), (mx0 + mx1) / 2, (button_y0 + button_y1) / 2, bar_h / 2);
         }
 
         // Optional status line right above the prompt bar.
@@ -651,8 +706,46 @@ impl CodeOverlay {
         self.cached_prompt = prompt.to_string();
         self.cached_has_key = has_key;
         self.cached_prompt_focused = prompt_focused;
+        self.cached_ime_height_px = ime_height_px;
         self.cached_image = Some(img);
     }
+}
+
+fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in paragraph.split_whitespace() {
+            let word_len = word.chars().count();
+            if current.is_empty() {
+                if word_len <= max_chars {
+                    current.push_str(word);
+                } else {
+                    let chars: Vec<char> = word.chars().collect();
+                    for chunk in chars.chunks(max_chars) {
+                        lines.push(chunk.iter().collect());
+                    }
+                }
+            } else if current.chars().count() + 1 + word_len <= max_chars {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn fill_rect(target: &mut Image<&mut [rgba8]>, x0: i32, y0: i32, x1: i32, y1: i32, color: rgba8) {

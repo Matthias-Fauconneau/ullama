@@ -5,6 +5,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.speech.RecognizerIntent;
@@ -13,6 +14,8 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
@@ -22,7 +25,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 
 public class UllamaActivity extends NativeActivity
-    implements TextWatcher, TextView.OnEditorActionListener, Runnable {
+    implements TextWatcher, TextView.OnEditorActionListener, View.OnApplyWindowInsetsListener, Runnable {
     public static final int SPEECH_REQUEST_CODE = 1001;
     public static final int CAMERA_REQUEST_CODE = 1002;
     public static final String ACTION_SPEECH_RESULT =
@@ -43,6 +46,7 @@ public class UllamaActivity extends NativeActivity
     private static native void nativeOnSpeechCancel();
     private static native void nativeOnImageCaptured(byte[] jpegBytes);
     private static native void nativeOnImageCancel();
+    private static native void nativeOnImeHeightChanged(int heightPx);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -64,6 +68,18 @@ public class UllamaActivity extends NativeActivity
 
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(1, 1);
         addContentView(hiddenInput, params);
+        if (getWindow() != null && getWindow().getDecorView() != null) {
+            getWindow().getDecorView().setOnApplyWindowInsetsListener(this);
+        }
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            nativeOnImeHeightChanged(imeBottom);
+        }
+        return view.onApplyWindowInsets(insets);
     }
 
     @Override

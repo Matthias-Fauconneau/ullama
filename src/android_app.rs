@@ -115,6 +115,15 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     send_from_jni(BackgroundEvent::ImageCancel);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnImeHeightChanged(
+    _env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    height_px: jni::sys::jint,
+) {
+    send_from_jni(BackgroundEvent::ImeHeight(height_px.max(0)));
+}
+
 enum BackgroundEvent {
     GlbReady(PathBuf),
     ScriptUpdated { source: String, path: PathBuf },
@@ -125,6 +134,7 @@ enum BackgroundEvent {
     SpeechCancel,
     ImageCaptured(Vec<u8>),
     ImageCancel,
+    ImeHeight(i32),
     Status(String),
     Error(String),
 }
@@ -225,6 +235,7 @@ struct UllamaWidget {
     api_key: Option<String>,
     prompt: String,
     prompt_focused: bool,
+    ime_height_px: i32,
     llm_busy: bool,
     status: String,
     open_progress: f32,
@@ -498,6 +509,7 @@ impl Widget for UllamaWidget {
                 &self.prompt,
                 self.api_key.is_some(),
                 self.prompt_focused,
+                self.ime_height_px,
             )?;
         }
         Ok(())
@@ -614,6 +626,12 @@ impl Widget for UllamaWidget {
                     BackgroundEvent::ImageCancel => {
                         if self.status == "Camera..." {
                             self.status.clear();
+                            need_paint = true;
+                        }
+                    }
+                    BackgroundEvent::ImeHeight(height_px) => {
+                        if self.ime_height_px != height_px {
+                            self.ime_height_px = height_px;
                             need_paint = true;
                         }
                     }
@@ -984,6 +1002,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 api_key,
                 prompt: String::new(),
                 prompt_focused: false,
+                ime_height_px: 0,
                 llm_busy: false,
                 status: initial_status,
                 open_progress: 1.0,

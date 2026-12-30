@@ -12,7 +12,7 @@ const MAX_ERROR_BODY_CHARS: usize = 300;
 pub const PRIMARY_MODEL: &str = "particle-ai/particle-1:free";
 pub const FALLBACK_MODELS: [&str; 3] = [
     PRIMARY_MODEL,
-    "google/gemma-4-26b-a4b-it:free",
+    "google/gemma-4-31b-it:free",
     "openrouter/free",
 ];
 
