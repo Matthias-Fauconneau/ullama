@@ -9,8 +9,12 @@ const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_ERROR_BODY_CHARS: usize = 300;
 
-pub const PRIMARY_MODEL: &str = "particle-1:free";
-pub const FALLBACK_MODEL: &str = "openrouter/free";
+pub const PRIMARY_MODEL: &str = "particle-ai/particle-1:free";
+pub const FALLBACK_MODELS: [&str; 3] = [
+    PRIMARY_MODEL,
+    "google/gemma-4-26b-a4b-it:free",
+    "openrouter/free",
+];
 
 const API_KEY_FILENAME: &str = "openrouter_key";
 const PKCE_VERIFIER_FILENAME: &str = "openrouter_pkce_verifier";
@@ -365,7 +369,7 @@ struct ChatMessage<'a> {
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'static str,
-    models: [&'static str; 2],
+    models: [&'static str; 3],
     messages: Vec<ChatMessage<'a>>,
 }
 
@@ -399,7 +403,7 @@ pub fn edit_ulam_model(
     );
     let payload = ChatRequest {
         model: PRIMARY_MODEL,
-        models: [PRIMARY_MODEL, FALLBACK_MODEL],
+        models: FALLBACK_MODELS,
         messages: vec![
             ChatMessage {
                 role: "system",
@@ -432,7 +436,7 @@ pub fn edit_ulam_model_with_image(
     );
     let payload = ChatRequest {
         model: PRIMARY_MODEL,
-        models: [PRIMARY_MODEL, FALLBACK_MODEL],
+        models: FALLBACK_MODELS,
         messages: vec![
             ChatMessage {
                 role: "system",
@@ -730,7 +734,7 @@ mod tests {
         let encoded = BASE64_STANDARD.encode([0xFFu8, 0xD8, 0xFF, 0xE0]);
         let payload = ChatRequest {
             model: PRIMARY_MODEL,
-            models: [PRIMARY_MODEL, FALLBACK_MODEL],
+            models: FALLBACK_MODELS,
             messages: vec![ChatMessage {
                 role: "user",
                 content: MessageContent::Parts(vec![

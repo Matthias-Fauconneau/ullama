@@ -30,6 +30,45 @@ pub fn open_url_in_browser(app: &AndroidApp, url: &str) -> Result<(), String> {
             jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
             &[JValue::Object(&action_view), JValue::Object(&uri)],
         )?;
+        // Open as an Android Custom Tab sheet when supported (Chrome/Fennec/Brave) so closing
+        // drops the user straight back into ullama without leaving stray browser tabs behind.
+        let extras = env.new_object(jni_str!("android/os/Bundle"), jni_sig!("()V"), &[])?;
+        let session_key = env.new_string("android.support.customtabs.extra.SESSION")?;
+        let null_binder = JObject::null();
+        let _ = env.call_method(
+            &extras,
+            jni_str!("putBinder"),
+            jni_sig!("(Ljava/lang/String;Landroid/os/IBinder;)V"),
+            &[JValue::Object(&session_key), JValue::Object(&null_binder)],
+        )?;
+        let _ = env.call_method(
+            &intent,
+            jni_str!("putExtras"),
+            jni_sig!("(Landroid/os/Bundle;)Landroid/content/Intent;"),
+            &[JValue::Object(&extras)],
+        )?;
+        let toolbar_key = env.new_string("android.support.customtabs.extra.TOOLBAR_COLOR")?;
+        let toolbar_color: i32 = 0xFF161B22u32 as i32; // #161b22 dark slate matching ullama
+        let _ = env.call_method(
+            &intent,
+            jni_str!("putExtra"),
+            jni_sig!("(Ljava/lang/String;I)Landroid/content/Intent;"),
+            &[JValue::Object(&toolbar_key), JValue::Int(toolbar_color)],
+        )?;
+        let title_key = env.new_string("android.support.customtabs.extra.TITLE_VISIBILITY")?;
+        let _ = env.call_method(
+            &intent,
+            jni_str!("putExtra"),
+            jni_sig!("(Ljava/lang/String;I)Landroid/content/Intent;"),
+            &[JValue::Object(&title_key), JValue::Int(0)],
+        )?;
+        let flag_no_history: i32 = 0x40000000; // Intent.FLAG_ACTIVITY_NO_HISTORY
+        let _ = env.call_method(
+            &intent,
+            jni_str!("addFlags"),
+            jni_sig!("(I)Landroid/content/Intent;"),
+            &[JValue::Int(flag_no_history)],
+        )?;
         let _ = env.call_method(
             &activity,
             jni_str!("startActivity"),
