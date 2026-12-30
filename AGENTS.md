@@ -2,6 +2,13 @@
 
 Android viewer and live Cranelift JIT playground for `ulam` procedural 3D models, built with Rust, Vulkano, `ui`, and `viewer`.
 
+## Product & Audience Guidelines
+
+- **Target users:** Non-English speaking children.
+- **UI language:** Prefer clear icons and visual affordances over English text in the user-facing app UI.
+- **Setup UX:** Keep setup steps as minimal and non-technical as possible.
+- **Developer debugging:** English is fine for logs, status diagnostics, and developer tooling.
+
 ## Repositories
 
 - **`ullama`** (this repo): Android app, `UllamaActivity.java`, OpenRouter PKCE client, animated syntax-highlighted overlay, Android intent handling.

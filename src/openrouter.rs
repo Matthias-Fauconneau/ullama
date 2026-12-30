@@ -1,8 +1,13 @@
 use std::path::Path;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_ERROR_BODY_CHARS: usize = 300;
 
 pub const PRIMARY_MODEL: &str = "particle-1:free";
 pub const FALLBACK_MODEL: &str = "openrouter/free";
@@ -37,52 +42,159 @@ pub fn build_auth_url(port: u16, code_challenge: &str) -> String {
     )
 }
 
-/// Waits for a single OpenRouter OAuth callback request on `listener`, extracts `?code=...`,
-/// sends a friendly HTML response, and closes the socket immediately.
+/// Waits for an OpenRouter OAuth callback request carrying `?code=...` on `listener`.
+/// Ignores unrelated browser requests (e.g. speculative preconnects, `/favicon.ico`, `OPTIONS`),
+/// sends an HTML response, and closes each socket immediately.
 pub fn wait_for_oauth_callback(listener: std::net::TcpListener) -> Result<String, String> {
     use std::io::{Read as _, Write as _};
 
-    let (mut stream, _) = listener
-        .accept()
-        .map_err(|err| format!("OAuth callback accept failed: {err}"))?;
-    let mut buf = [0u8; 4096];
-    let n = stream
-        .read(&mut buf)
-        .map_err(|err| format!("OAuth callback read failed: {err}"))?;
-    let request = String::from_utf8_lossy(&buf[..n]);
-    let request_line = request.lines().next().unwrap_or("");
-    let path = request_line.split_whitespace().nth(1).unwrap_or("");
+    loop {
+        let (mut stream, peer_address) = listener
+            .accept()
+            .map_err(|err| format!("OAuth callback accept failed: {err}"))?;
+        let _ = stream.set_read_timeout(Some(CALLBACK_READ_TIMEOUT));
 
-    let code = path
-        .split_once('?')
-        .and_then(|(_, query)| {
-            query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("code="))
-        })
-        .map(|s| s.to_string());
+        let mut buffer = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 2048];
+        let mut read_error = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(bytes_read) => {
+                    buffer.extend_from_slice(&chunk[..bytes_read]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n")
+                        || buffer.len() >= MAX_CALLBACK_REQUEST_BYTES
+                    {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
+            }
+        }
 
-    let (status, body) = if code.is_some() {
-        (
-            "200 OK",
-            "<html><body style='font-family:sans-serif;background:#161b22;color:#e6edf3;padding:2rem;'>\
-             <h2>OpenRouter connected!</h2><p>You can return to <b>ullama</b> now.</p>\
-             <script>window.close();</script></body></html>",
-        )
-    } else {
-        (
-            "400 Bad Request",
-            "<html><body><h2>Missing authorization code</h2></body></html>",
-        )
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
+        if let Some(err) = read_error {
+            log::warn!("OAuth callback read failed from {peer_address}: {err}");
+            continue;
+        }
+        if buffer.is_empty() {
+            log::info!("Ignoring empty OAuth callback connection from {peer_address}");
+            continue;
+        }
 
-    code.ok_or_else(|| "OAuth callback did not contain a `code` parameter".to_string())
+        let request = String::from_utf8_lossy(&buffer);
+        let request_line = request.lines().next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target_path = parts.next().unwrap_or("");
+
+        if method != "GET" {
+            log::info!("Ignoring non-GET OAuth callback request: {method} {target_path}");
+            let response = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            continue;
+        }
+
+        let code = extract_query_parameter(target_path, "code");
+        let error_parameter = extract_query_parameter(target_path, "error");
+
+        if let Some(code) = code {
+            log::info!(
+                "Received OAuth callback code (length {}) on {}",
+                code.len(),
+                target_path.split('?').next().unwrap_or(target_path)
+            );
+            let body = "<html><body style='font-family:sans-serif;background:#161b22;color:#e6edf3;padding:2rem;'>\
+                 <h2>OpenRouter connected!</h2><p>You can return to <b>ullama</b> now.</p>\
+                 <script>window.close();</script></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            return Ok(code);
+        }
+
+        if let Some(oauth_error) = error_parameter {
+            let description =
+                extract_query_parameter(target_path, "error_description").unwrap_or_default();
+            log::error!("OpenRouter OAuth callback returned error: {oauth_error} {description}");
+            let body = "<html><body><h2>OpenRouter authorization failed</h2><p>You can return to <b>ullama</b>.</p></body></html>";
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            return if description.is_empty() {
+                Err(format!("OpenRouter authorization failed: {oauth_error}"))
+            } else {
+                Err(format!(
+                    "OpenRouter authorization failed: {oauth_error} ({description})"
+                ))
+            };
+        }
+
+        log::info!("Ignoring OAuth callback request without code: {target_path}");
+        let body = "Not found";
+        let response = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+fn extract_query_parameter(target_path: &str, name: &str) -> Option<String> {
+    let (_, query) = target_path.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    let prefix = format!("{name}=");
+    query.split('&').find_map(|pair| {
+        pair.strip_prefix(&prefix)
+            .map(percent_decode)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                output.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    output.push(((high << 4) | low) as u8);
+                    index += 3;
+                } else {
+                    output.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                output.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
 }
 
 pub fn take_pkce_verifier(dir: &Path) -> Result<String, String> {
@@ -122,18 +234,72 @@ struct KeyExchangeResponse {
 }
 
 pub fn exchange_code(code: &str, code_verifier: &str) -> Result<String, String> {
+    exchange_code_with_endpoint(
+        "https://openrouter.ai/api/v1/auth/keys",
+        code,
+        code_verifier,
+    )
+}
+
+fn exchange_code_with_endpoint(
+    endpoint: &str,
+    code: &str,
+    code_verifier: &str,
+) -> Result<String, String> {
+    log::info!(
+        "Exchanging OpenRouter OAuth code (code length {}, verifier length {})",
+        code.len(),
+        code_verifier.len()
+    );
     let payload = KeyExchangeRequest {
         code,
         code_verifier,
         code_challenge_method: "S256",
     };
-    let response: KeyExchangeResponse = ureq::post("https://openrouter.ai/api/v1/auth/keys")
+    let response = match ureq::post(endpoint)
         .set("Content-Type", "application/json")
         .send_json(payload)
-        .map_err(|err| format!("OpenRouter key exchange failed: {err}"))?
-        .into_json()
-        .map_err(|err| format!("invalid OpenRouter key response: {err}"))?;
-    Ok(response.key)
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => {
+            let raw_body = response.into_string().unwrap_or_default();
+            let summary = truncate_for_display(&raw_body, MAX_ERROR_BODY_CHARS);
+            let message = if summary.is_empty() {
+                format!("OpenRouter key exchange failed: HTTP {status}")
+            } else {
+                format!("OpenRouter key exchange failed: HTTP {status}: {summary}")
+            };
+            log::error!("{message}");
+            return Err(message);
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            let message = format!(
+                "OpenRouter key exchange failed: transport {:?}: {transport}",
+                transport.kind()
+            );
+            log::error!("{message}");
+            return Err(message);
+        }
+    };
+    let parsed: KeyExchangeResponse = response.into_json().map_err(|err| {
+        let message = format!("invalid OpenRouter key response: {err}");
+        log::error!("{message}");
+        message
+    })?;
+    log::info!(
+        "OpenRouter key exchange succeeded (key length {})",
+        parsed.key.len()
+    );
+    Ok(parsed.key)
+}
+
+fn truncate_for_display(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{prefix}...")
 }
 
 #[derive(Serialize)]
@@ -232,4 +398,189 @@ fn extract_code_block(content: &str) -> Option<String> {
     let rest = rest.strip_prefix('\n').unwrap_or(rest);
     let end = rest.find("```")?;
     Some(rest[..end].trim_end().to_string() + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn extract_query_parameter_decodes_percent_encoding() {
+        assert_eq!(
+            extract_query_parameter("/callback?foo=1&code=abc%2Bdef%2F123#frag", "code"),
+            Some("abc+def/123".to_string())
+        );
+        assert_eq!(extract_query_parameter("/callback?code=", "code"), None);
+        assert_eq!(extract_query_parameter("/favicon.ico", "code"), None);
+    }
+
+    #[test]
+    fn wait_for_oauth_callback_ignores_preconnect_and_favicon() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+
+        let client = std::thread::spawn(move || {
+            // 1. Empty preconnect
+            drop(TcpStream::connect(address).expect("connect empty"));
+            // 2. Favicon request
+            let mut favicon = TcpStream::connect(address).expect("connect favicon");
+            favicon
+                .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .expect("write favicon");
+            let mut response = String::new();
+            favicon.read_to_string(&mut response).expect("read favicon");
+            assert!(response.starts_with("HTTP/1.1 404"));
+            // 3. Actual OAuth callback
+            let mut callback = TcpStream::connect(address).expect("connect callback");
+            callback
+                .write_all(b"GET /callback?code=test%2Dcode%5F1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .expect("write callback");
+            let mut ok_response = String::new();
+            callback
+                .read_to_string(&mut ok_response)
+                .expect("read callback");
+            assert!(ok_response.starts_with("HTTP/1.1 200"));
+        });
+
+        let code = wait_for_oauth_callback(listener).expect("receive oauth code");
+        client.join().expect("client thread");
+        assert_eq!(code, "test-code_1");
+    }
+
+    #[test]
+    fn pkce_challenge_uses_sha256_base64url_without_padding() {
+        let pkce = generate_pkce_challenge().expect("generate pkce");
+        assert!(pkce.verifier.len() >= 43);
+        assert!(!pkce.verifier.contains('='));
+        assert!(!pkce.challenge.contains('='));
+        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.verifier.as_bytes()));
+        assert_eq!(pkce.challenge, expected);
+    }
+
+    #[test]
+    fn wait_for_oauth_callback_surfaces_oauth_error_parameter() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).expect("connect callback");
+            stream
+                .write_all(
+                    b"GET /callback?error=access_denied&error_description=user+cancelled HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                )
+                .expect("write error callback");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read error response");
+            assert!(response.starts_with("HTTP/1.1 400"));
+        });
+
+        let err = wait_for_oauth_callback(listener).expect_err("expected oauth error");
+        client.join().expect("client thread");
+        assert!(err.contains("access_denied"), "unexpected error: {err}");
+        assert!(err.contains("user cancelled"), "unexpected error: {err}");
+    }
+
+    fn spawn_mock_exchange_server(
+        status: &str,
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let status = status.to_string();
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).expect("read request");
+                if n == 0 {
+                    break None;
+                }
+                request_bytes.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = request_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            if let Some(end) = header_end {
+                let headers = String::from_utf8_lossy(&request_bytes[..end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while request_bytes.len() - end < content_length {
+                    let n = stream.read(&mut chunk).expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    request_bytes.extend_from_slice(&chunk[..n]);
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            String::from_utf8_lossy(&request_bytes).into_owned()
+        });
+        (format!("http://{address}/api/v1/auth/keys"), handle)
+    }
+
+    #[test]
+    fn exchange_code_parses_success_response_and_sends_pkce_payload() {
+        let (endpoint, server) = spawn_mock_exchange_server("200 OK", r#"{"key":"sk-or-test-123"}"#);
+        let key = exchange_code_with_endpoint(&endpoint, "auth-code-1", "verifier-1")
+            .expect("exchange should succeed");
+        let raw_request = server.join().expect("server thread");
+        assert_eq!(key, "sk-or-test-123");
+        assert!(raw_request.contains("\"code\":\"auth-code-1\""));
+        assert!(raw_request.contains("\"code_verifier\":\"verifier-1\""));
+        assert!(raw_request.contains("\"code_challenge_method\":\"S256\""));
+    }
+
+    #[test]
+    fn exchange_code_includes_http_error_body() {
+        let (endpoint, server) = spawn_mock_exchange_server(
+            "400 Bad Request",
+            r#"{"error":{"message":"Invalid code","code":400}}"#,
+        );
+        let err = exchange_code_with_endpoint(&endpoint, "bad-code", "verifier-1")
+            .expect_err("expected HTTP 400 error");
+        let _ = server.join();
+        assert!(err.contains("HTTP 400"), "unexpected error: {err}");
+        assert!(err.contains("Invalid code"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn exchange_code_reports_invalid_json_and_transport_error() {
+        let (endpoint, server) = spawn_mock_exchange_server("200 OK", "not-json");
+        let err = exchange_code_with_endpoint(&endpoint, "code", "verifier")
+            .expect_err("expected invalid json error");
+        let _ = server.join();
+        assert!(
+            err.contains("invalid OpenRouter key response"),
+            "unexpected error: {err}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral listener");
+        let closed_address = listener.local_addr().expect("ephemeral address");
+        drop(listener);
+        let closed_endpoint = format!("http://{closed_address}/api/v1/auth/keys");
+        let transport_err = exchange_code_with_endpoint(&closed_endpoint, "code", "verifier")
+            .expect_err("expected transport error");
+        assert!(
+            transport_err.contains("transport"),
+            "unexpected error: {transport_err}"
+        );
+    }
 }
