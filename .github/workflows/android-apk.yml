@@ -105,9 +105,9 @@ jobs:
           python3 scripts/gen-manifest.py "$APK_DIR/AndroidManifest.xml"
 
           # 6. Compile manifest to binary XML and link APK with aapt2
-          "$BUILD_TOOLS/aapt2" compile -o "$APK_DIR/manifest.o" "$APK_DIR/AndroidManifest.xml"
+          "$BUILD_TOOLS/aapt2" compile -o "$APK_DIR" "$APK_DIR/AndroidManifest.xml"
           "$BUILD_TOOLS/aapt2" link -o "$APK_DIR/unsigned.apk" \
-            --manifest "$APK_DIR/manifest.o" \
+            --manifest "$APK_DIR/AndroidManifest.flat" \
             -I "$ANDROID_JAR" \
             --no-auto-version \
             --no-version-vectors
