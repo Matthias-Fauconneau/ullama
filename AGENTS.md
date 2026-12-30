@@ -38,7 +38,7 @@ Compiles `java/io/github/matthias_fauconneau/ullama/UllamaActivity.java` with `j
 
 ## Connecting to the Pixel 7 Pro
 
-Default host: `Pixel-7-Pro.fritz.box` (`PHONE_HOST`, `SSH_USER=u0_a602`, `SSH_PORT=8022`).
+Default host: `Pixel-7-Pro.fritz.box` (`PHONE_HOST`, `SSH_USER=u0_a602`, `SSH_PORT=8022`, last known wireless ADB port: `39937` — may change when Wireless debugging restarts).
 
 ```bash
 # Pair wireless ADB (one-time per host, using the Pairing dialog port & code)

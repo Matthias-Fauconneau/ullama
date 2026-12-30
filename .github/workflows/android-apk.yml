@@ -73,7 +73,7 @@ jobs:
             fi
           else
             echo "version_name=${cargo_version}-alpha.${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-            echo "debuggable=true" >> "$GITHUB_OUTPUT"
+            echo "debuggable=false" >> "$GITHUB_OUTPUT"
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
             echo "release_tag=alpha" >> "$GITHUB_OUTPUT"
             echo "release_name=Alpha (build #${RUN_NUMBER})" >> "$GITHUB_OUTPUT"
@@ -155,13 +155,13 @@ jobs:
             $(find "$CLASSES_DIR" -name '*.class')
 
           # 3. Build the Rust cdylib (no cargo-apk / ndk-build needed)
-          cargo build --target aarch64-linux-android --lib
+          cargo build --release --target aarch64-linux-android --lib
 
           # 4. Create APK directory structure
           APK_DIR="target/apk_build"
           rm -rf "$APK_DIR"
           mkdir -p "$APK_DIR/lib/arm64-v8a"
-          cp "target/aarch64-linux-android/debug/libullama.so" \
+          cp "target/aarch64-linux-android/release/libullama.so" \
             "$APK_DIR/lib/arm64-v8a/libullama.so"
           "$NDK_BIN/llvm-strip" --strip-unneeded \
             "$APK_DIR/lib/arm64-v8a/libullama.so"

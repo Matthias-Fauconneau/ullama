@@ -51,8 +51,14 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     _class: jni::objects::JClass<'_>,
     text: jni::objects::JString<'_>,
 ) {
-    let _ = env.with_env(|_| -> jni::errors::Result<()> {
-        send_from_jni(BackgroundEvent::PromptText(text.to_string()));
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        match text.try_to_string(env) {
+            Ok(value) => {
+                log::info!("nativeOnPromptText len={}", value.len());
+                send_from_jni(BackgroundEvent::PromptText(value));
+            }
+            Err(err) => log::error!("nativeOnPromptText failed: {err}"),
+        }
         Ok(())
     });
 }
@@ -63,8 +69,14 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     _class: jni::objects::JClass<'_>,
     text: jni::objects::JString<'_>,
 ) {
-    let _ = env.with_env(|_| -> jni::errors::Result<()> {
-        send_from_jni(BackgroundEvent::PromptSubmit(text.to_string()));
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        match text.try_to_string(env) {
+            Ok(value) => {
+                log::info!("nativeOnPromptSubmit len={}", value.len());
+                send_from_jni(BackgroundEvent::PromptSubmit(value));
+            }
+            Err(err) => log::error!("nativeOnPromptSubmit failed: {err}"),
+        }
         Ok(())
     });
 }
@@ -75,8 +87,11 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     _class: jni::objects::JClass<'_>,
     text: jni::objects::JString<'_>,
 ) {
-    let _ = env.with_env(|_| -> jni::errors::Result<()> {
-        send_from_jni(BackgroundEvent::SpeechResult(text.to_string()));
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        match text.try_to_string(env) {
+            Ok(value) => send_from_jni(BackgroundEvent::SpeechResult(value)),
+            Err(err) => log::error!("nativeOnSpeechResult failed: {err}"),
+        }
         Ok(())
     });
 }
@@ -130,8 +145,11 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     _class: jni::objects::JClass<'_>,
     text: jni::objects::JString<'_>,
 ) {
-    let _ = env.with_env(|_| -> jni::errors::Result<()> {
-        send_from_jni(BackgroundEvent::ClipboardText(text.to_string()));
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        match text.try_to_string(env) {
+            Ok(value) => send_from_jni(BackgroundEvent::ClipboardText(value)),
+            Err(err) => log::error!("nativeOnClipboardText failed: {err}"),
+        }
         Ok(())
     });
 }
