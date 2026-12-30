@@ -16,13 +16,10 @@ notify = "*"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ui = { path = "deps/iso-hex-renderer/ulam/viewer/ui", features = ["text"] }
-ulam = { path = "deps/iso-hex-renderer/ulam", features = ["full"] }
+ui = { git = "https://github.com/Matthias-Fauconneau/ui", branch = "stable-fix", features = ["text"] }
+ulam = { git = "https://github.com/Matthias-Fauconneau/ulam", features = ["full"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
-viewer = { path = "deps/iso-hex-renderer/ulam/viewer" }
-
-[patch."https://github.com/Matthias-Fauconneau/ui"]
-ui = { path = "deps/iso-hex-renderer/ulam/viewer/ui" }
+viewer = { git = "https://github.com/Matthias-Fauconneau/viewer", branch = "stable-fix" }
 
 [package.metadata.android]
 package = "io.github.matthias_fauconneau.ullama"

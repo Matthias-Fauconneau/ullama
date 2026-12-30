@@ -26,13 +26,10 @@ jobs:
           platforms: android-34
           ndk: 27.2.12479018
 
-      - name: Install Rust nightly + Android target
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install Rust stable + Android target
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-
-      - name: Install cargo-apk
-        run: cargo install cargo-apk
 
       - name: Generate debug signing keystore
         run: |
@@ -51,8 +48,6 @@ jobs:
         env:
           ANDROID_HOME: ${{ env.ANDROID_HOME }}
           ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           set -euo pipefail
 
@@ -75,31 +70,120 @@ jobs:
           "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
             $(find "$CLASSES_DIR" -name '*.class')
 
-          # 3. Build the Rust cdylib into an APK (placeholder classes.dex)
-          cargo apk build --target aarch64-linux-android
+          # 3. Build the Rust cdylib (no cargo-apk / ndk-build needed)
+          cargo build --target aarch64-linux-android --lib
 
-          # 4. Swap in our real classes.dex
-          python3 - "$APK" "$DEX_DIR/classes.dex" <<'PY'
-          import sys, zipfile, os
-          apk_path, dex_path = sys.argv[1], sys.argv[2]
-          with open(dex_path, "rb") as f:
-              dex_bytes = f.read()
-          tmp = apk_path + ".tmp"
-          with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
-              for item in zin.infolist():
-                  if item.filename == "classes.dex" or item.filename.startswith("META-INF/"):
-                      continue
-                  zout.writestr(item, zin.read(item.filename))
-              zout.writestr("classes.dex", dex_bytes, compress_type=zipfile.ZIP_DEFLATED)
-          os.replace(tmp, apk_path)
-          PY
+          # 4. Create APK directory structure
+          APK_DIR="target/apk_build"
+          rm -rf "$APK_DIR"
+          mkdir -p "$APK_DIR/lib/arm64-v8a"
+          cp "target/aarch64-linux-android/debug/libullama.so" \
+            "$APK_DIR/lib/arm64-v8a/libullama.so"
 
-          # 5. Zipalign
+          # 5. Generate AndroidManifest.xml from Cargo.toml metadata
+          cat > "$APK_DIR/AndroidManifest.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.matthias_fauconneau.ullama">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature
+        android:name="android.hardware.vulkan.version"
+        android:required="true"
+        android:version="0x00401000" />
+
+    <application
+        android:hasCode="true"
+        android:label="Ullama">
+
+        <activity
+            android:name=".UllamaActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="ullama" android:host="auth" android:pathPrefix="/openrouter" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.ulam" />
+                <data android:pathPattern=".*\\.glb" />
+                <data android:pathPattern=".*\\.gltf" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.ulam" />
+                <data android:pathPattern=".*\\.glb" />
+                <data android:pathPattern=".*\\.gltf" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:mimeType="model/gltf-binary" />
+                <data android:mimeType="model/gltf+json" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+        </activity>
+
+    </application>
+</manifest>
+XML
+
+          # 6. Compile manifest to binary XML and link APK with aapt2
+          "$BUILD_TOOLS/aapt2" compile -o "$APK_DIR/manifest.o" "$APK_DIR/AndroidManifest.xml"
+          "$BUILD_TOOLS/aapt2" link -o "$APK_DIR/unsigned.apk" \
+            --manifest "$APK_DIR/manifest.o" \
+            -I "$ANDROID_JAR" \
+            --no-auto-version \
+            --no-version-vectors
+
+          # 7. Add classes.dex and native lib to the APK
+          python3 - "$APK_DIR/unsigned.apk" "$DEX_DIR/classes.dex" "$APK_DIR/lib/arm64-v8a/libullama.so" <<'PY'
+import sys, zipfile, os
+apk_path, dex_path, so_path = sys.argv[1], sys.argv[2], sys.argv[3]
+tmp = apk_path + ".tmp"
+with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
+    for item in zin.infolist():
+        zout.writestr(item, zin.read(item.filename))
+    with open(dex_path, "rb") as f:
+        zout.writestr("classes.dex", f.read(), compress_type=zipfile.ZIP_DEFLATED)
+    with open(so_path, "rb") as f:
+        zout.writestr("lib/arm64-v8a/libullama.so", f.read(), compress_type=zipfile.ZIP_DEFLATED)
+os.replace(tmp, apk_path)
+PY
+
+          mv "$APK_DIR/unsigned.apk" "$APK"
+
+          # 8. Zipalign
           rm -f "$ALIGNED_APK"
           "$BUILD_TOOLS/zipalign" -f -p 4 "$APK" "$ALIGNED_APK"
           mv "$ALIGNED_APK" "$APK"
 
-          # 6. Sign with the debug keystore
+          # 9. Sign with the debug keystore
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE" \
             --ks-pass pass:android \
