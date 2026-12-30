@@ -312,3 +312,32 @@ pub fn start_camera_capture(app: &AndroidApp) -> Result<(), String> {
     })
     .map_err(|err| format!("failed to start camera capture: {err}"))
 }
+
+pub fn read_clipboard_text(app: &AndroidApp) -> Option<String> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let obj = env
+            .call_method(
+                &activity,
+                jni_str!("readClipboardText"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let _ = activity.into_raw();
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let text = unsafe { JString::from_raw(env, obj.into_raw()) }.to_string();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    })
+    .ok()
+    .flatten()
+}

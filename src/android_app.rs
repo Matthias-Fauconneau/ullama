@@ -11,7 +11,7 @@ use viewer::{LoadOptions, ViewerState, ViewerWidget, VulkanRenderer, cli, model}
 
 use crate::android_intent::{self, IncomingIntent};
 use crate::code_overlay::CodeOverlay;
-use crate::openrouter;
+use crate::{gemini, openrouter};
 
 const CUBE_GLTF: &[u8] = include_bytes!("examples/cube.gltf");
 const COMMON_ULAM: &str = include_str!("examples/common.ulam");
@@ -124,6 +124,18 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     send_from_jni(BackgroundEvent::ImeHeight(height_px.max(0)));
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnClipboardText(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    text: jni::objects::JString<'_>,
+) {
+    let _ = env.with_env(|_| -> jni::errors::Result<()> {
+        send_from_jni(BackgroundEvent::ClipboardText(text.to_string()));
+        Ok(())
+    });
+}
+
 enum BackgroundEvent {
     GlbReady(PathBuf),
     ScriptUpdated { source: String, path: PathBuf },
@@ -135,6 +147,7 @@ enum BackgroundEvent {
     ImageCaptured(Vec<u8>),
     ImageCancel,
     ImeHeight(i32),
+    ClipboardText(String),
     Status(String),
     Error(String),
 }
@@ -233,6 +246,7 @@ struct UllamaWidget {
     bg_rx: mpsc::Receiver<BackgroundEvent>,
     trigger: std::os::fd::OwnedFd,
     api_key: Option<String>,
+    gemini_api_key: Option<String>,
     prompt: String,
     prompt_focused: bool,
     ime_height_px: i32,
@@ -372,6 +386,18 @@ impl UllamaWidget {
             }
             IncomingIntent::SharedText(text) => {
                 let trimmed = text.trim();
+                if gemini::is_gemini_api_key(trimmed) {
+                    match gemini::save_api_key(&self.data_dir, trimmed) {
+                        Ok(()) => {
+                            self.gemini_api_key = Some(trimmed.to_string());
+                            self.status = "Gemini key saved!".to_string();
+                        }
+                        Err(err) => {
+                            self.status = format!("ERR: {err}");
+                        }
+                    }
+                    return true;
+                }
                 if trimmed.starts_with("sk-or-") && !trimmed.contains('\n') {
                     match openrouter::save_api_key(&self.data_dir, trimmed) {
                         Ok(()) => {
@@ -416,14 +442,63 @@ impl UllamaWidget {
         self.submit_request(prompt, None);
     }
 
+    fn start_gemini_setup(&mut self) {
+        log::info!("Opening Google AI Studio for Gemini API key setup");
+        if let Err(err) =
+            android_intent::open_url_in_browser(&self.android_app, "https://aistudio.google.com/apikey")
+        {
+            self.status = format!("ERR: {err}");
+        } else {
+            self.status = "Copy Gemini key, then return".to_string();
+        }
+    }
+
+    fn try_import_api_key_from_clipboard(&mut self) -> bool {
+        let Some(text) = android_intent::read_clipboard_text(&self.android_app) else {
+            return false;
+        };
+        self.try_import_api_key_text(&text)
+    }
+
+    fn try_import_api_key_text(&mut self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if gemini::is_gemini_api_key(trimmed)
+            && self.gemini_api_key.as_deref() != Some(trimmed)
+        {
+            if gemini::save_api_key(&self.data_dir, trimmed).is_ok() {
+                self.gemini_api_key = Some(trimmed.to_string());
+                self.status = "Gemini connected!".to_string();
+                log::info!("Imported Gemini API key from clipboard");
+                return true;
+            }
+        } else if trimmed.starts_with("sk-or-")
+            && !trimmed.contains('\n')
+            && self.api_key.as_deref() != Some(trimmed)
+        {
+            if openrouter::save_api_key(&self.data_dir, trimmed).is_ok() {
+                self.api_key = Some(trimmed.to_string());
+                self.status = "OpenRouter connected!".to_string();
+                log::info!("Imported OpenRouter API key from clipboard");
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_api_key(&self) -> bool {
+        self.gemini_api_key.is_some() || self.api_key.is_some()
+    }
+
     fn submit_request(&mut self, prompt: String, image_jpeg: Option<Vec<u8>>) {
         if self.llm_busy {
             return;
         }
-        let Some(api_key) = self.api_key.clone() else {
+        let gemini_api_key = self.gemini_api_key.clone();
+        let openrouter_api_key = self.api_key.clone();
+        if gemini_api_key.is_none() && openrouter_api_key.is_none() {
             self.start_openrouter_oauth();
             return;
-        };
+        }
         let Some(current_source) = self.overlay.as_ref().map(|o| o.source().to_string()) else {
             return;
         };
@@ -431,7 +506,12 @@ impl UllamaWidget {
         self.prompt.clear();
         self.prompt_focused = false;
         android_intent::hide_prompt_keyboard(&self.android_app);
-        self.status = format!("Asking {}...", openrouter::PRIMARY_MODEL);
+        let initial_model = if gemini_api_key.is_some() {
+            gemini::PRIMARY_MODEL
+        } else {
+            openrouter::PRIMARY_MODEL
+        };
+        self.status = format!("Asking {initial_model}...");
 
         let tx = self.bg_tx.clone();
         let Ok(trigger) = self.trigger.try_clone() else {
@@ -443,15 +523,38 @@ impl UllamaWidget {
         let glb_path = script_path.with_extension("glb");
 
         std::thread::spawn(move || {
-            let result = match image_jpeg {
-                Some(jpeg_bytes) => openrouter::edit_ulam_model_with_image(
-                    &api_key,
-                    &current_source,
-                    &prompt,
-                    &jpeg_bytes,
-                ),
-                None => openrouter::edit_ulam_model(&api_key, &current_source, &prompt),
-            };
+            let mut result = Err("no API key configured".to_string());
+            if let Some(ref key) = gemini_api_key {
+                result = match image_jpeg.as_deref() {
+                    Some(jpeg_bytes) => gemini::edit_ulam_model_with_image(
+                        key,
+                        &current_source,
+                        &prompt,
+                        jpeg_bytes,
+                    ),
+                    None => gemini::edit_ulam_model(key, &current_source, &prompt),
+                };
+            }
+            if result.is_err()
+                && let Some(ref key) = openrouter_api_key
+            {
+                if gemini_api_key.is_some() {
+                    let _ = tx.send(BackgroundEvent::Status(format!(
+                        "Fallback: asking {}...",
+                        openrouter::PRIMARY_MODEL
+                    )));
+                    let _ = ui::trigger(&trigger);
+                }
+                result = match image_jpeg.as_deref() {
+                    Some(jpeg_bytes) => openrouter::edit_ulam_model_with_image(
+                        key,
+                        &current_source,
+                        &prompt,
+                        jpeg_bytes,
+                    ),
+                    None => openrouter::edit_ulam_model(key, &current_source, &prompt),
+                };
+            }
             match result {
                 Ok((new_source, used_model)) => {
                     if let Err(err) = std::fs::write(&script_path, &new_source) {
@@ -478,7 +581,12 @@ impl UllamaWidget {
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(BackgroundEvent::Error(err));
+                    let hint = if gemini_api_key.is_none() && err.contains("429") {
+                        " (share a Gemini AIza... key as backup)"
+                    } else {
+                        ""
+                    };
+                    let _ = tx.send(BackgroundEvent::Error(format!("{err}{hint}")));
                 }
             }
             let _ = ui::trigger(&trigger);
@@ -497,6 +605,7 @@ impl Widget for UllamaWidget {
     ) -> UiResult {
         self.viewer
             .paint(context, commands, target.clone(), size, offset)?;
+        let has_key = self.has_api_key();
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.paint(
                 context,
@@ -507,7 +616,7 @@ impl Widget for UllamaWidget {
                 self.scroll_y,
                 &self.status,
                 &self.prompt,
-                self.api_key.is_some(),
+                has_key,
                 self.prompt_focused,
                 self.ime_height_px,
             )?;
@@ -544,10 +653,11 @@ impl Widget for UllamaWidget {
             }
         }
 
-        if let Event::Stale = event
-            && let Some(intent) = android_intent::consume_incoming_intent(&self.android_app)
-        {
-            need_paint |= self.handle_incoming_intent(intent);
+        if let Event::Stale = event {
+            if let Some(intent) = android_intent::consume_incoming_intent(&self.android_app) {
+                need_paint |= self.handle_incoming_intent(intent);
+            }
+            need_paint |= self.try_import_api_key_from_clipboard();
         }
 
         if let Event::Trigger = event {
@@ -635,6 +745,9 @@ impl Widget for UllamaWidget {
                             need_paint = true;
                         }
                     }
+                    BackgroundEvent::ClipboardText(text) => {
+                        need_paint |= self.try_import_api_key_text(&text);
+                    }
                     BackgroundEvent::Status(msg) => {
                         self.status = msg;
                         need_paint = true;
@@ -712,7 +825,18 @@ impl Widget for UllamaWidget {
 
             if is_open
                 && *state != 0
-                && self.api_key.is_some()
+                && self.gemini_api_key.is_none()
+                && self.status.contains("429")
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_status_hit(size, self.open_progress, position.x, position.y)
+            {
+                self.start_gemini_setup();
+                return Ok(true);
+            }
+
+            if is_open
+                && *state != 0
+                && self.has_api_key()
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_camera_hit(size, self.open_progress, position.x, position.y)
             {
@@ -726,7 +850,7 @@ impl Widget for UllamaWidget {
 
             if is_open
                 && *state != 0
-                && self.api_key.is_some()
+                && self.has_api_key()
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_mic_hit(size, self.open_progress, position.x, position.y)
             {
@@ -746,7 +870,7 @@ impl Widget for UllamaWidget {
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_prompt_hit(size, self.open_progress, position.x, position.y)
             {
-                if self.api_key.is_none() {
+                if !self.has_api_key() {
                     self.start_openrouter_oauth();
                 } else {
                     self.prompt_focused = true;
@@ -880,6 +1004,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let _ = JNI_BRIDGE.set((Mutex::new(bg_tx.clone()), trigger_for_jni));
 
     let mut api_key = openrouter::load_api_key(&data_dir);
+    let mut gemini_api_key = gemini::load_api_key(&data_dir);
 
     if let Some(intent) = android_intent::consume_incoming_intent(&app) {
         match intent {
@@ -924,7 +1049,12 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
             }
             IncomingIntent::SharedText(text) => {
                 let trimmed = text.trim();
-                if trimmed.starts_with("sk-or-") && !trimmed.contains('\n') {
+                if gemini::is_gemini_api_key(trimmed) {
+                    if gemini::save_api_key(&data_dir, trimmed).is_ok() {
+                        gemini_api_key = Some(trimmed.to_string());
+                        initial_status = "Gemini key saved!".to_string();
+                    }
+                } else if trimmed.starts_with("sk-or-") && !trimmed.contains('\n') {
                     if openrouter::save_api_key(&data_dir, trimmed).is_ok() {
                         api_key = Some(trimmed.to_string());
                         initial_status = "OpenRouter key saved!".to_string();
@@ -1000,6 +1130,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 bg_rx,
                 trigger: trigger_for_widget,
                 api_key,
+                gemini_api_key,
                 prompt: String::new(),
                 prompt_focused: false,
                 ime_height_px: 0,

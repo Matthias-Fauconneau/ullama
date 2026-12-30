@@ -1,3 +1,4 @@
+pub mod gemini;
 pub mod openrouter;
 
 #[cfg(target_os = "android")]

@@ -55,6 +55,7 @@ pub struct CodeOverlay {
     mic_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
     camera_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
     new_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
+    status_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
     speech_available: bool,
 }
 
@@ -81,6 +82,7 @@ impl CodeOverlay {
             mic_rect: [0, 0, 0, 0],
             camera_rect: [0, 0, 0, 0],
             new_rect: [0, 0, 0, 0],
+            status_rect: [0, 0, 0, 0],
             speech_available,
         }
     }
@@ -157,6 +159,18 @@ impl CodeOverlay {
             && y <= self.new_rect[3] + pad
     }
 
+    pub fn is_status_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if self.status_rect[2] <= self.status_rect[0] {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let pad = 20;
+        local_x >= self.status_rect[0] - pad
+            && local_x <= self.status_rect[2] + pad
+            && y >= self.status_rect[1] - pad
+            && y <= self.status_rect[3] + pad
+    }
+
     pub fn panel_offset_x(&self, view_size: size, open_progress: f32) -> f32 {
         let closed_x = (view_size.x as i32 - self.handle_width).max(0) as f32;
         (1.0 - open_progress.clamp(0.0, 1.0)) * closed_x
@@ -211,7 +225,12 @@ impl CodeOverlay {
             self.dirty = false;
         }
 
-        let offset_x = self.panel_offset_x(view_size, open_progress);
+        let expanded_prompt = prompt_focused && has_key;
+        let offset_x = if expanded_prompt {
+            0.0
+        } else {
+            self.panel_offset_x(view_size, open_progress)
+        };
         if let Some(pass) = self.gpu_pass.as_mut() {
             pass.draw(context, commands, target, offset_x)?;
         }
@@ -244,7 +263,10 @@ impl CodeOverlay {
         self.handle_width = handle_w;
         let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
         let bottom_inset = (view_size.y as i32 / 10).clamp(112, 180);
-        let text_left = handle_w + 28;
+        let expanded_prompt = prompt_focused && has_key;
+        let text_left = if expanded_prompt { 28 } else { handle_w + 28 };
+        let approx_char_w = (target_pixel_height as i32 * 3) / 5;
+        let cap_center_fix = scale.iceil(font[0].ascender() as i32) / 2;
 
         let mut img = Image::fill(
             view_size,
@@ -256,136 +278,252 @@ impl CodeOverlay {
             },
         );
 
-        // Translucent dark slate code panel starting immediately right of the handle edge.
-        fill_rect(
-            &mut img.as_mut(),
-            handle_w,
-            0,
-            view_size.x as i32,
-            view_size.y as i32,
-            rgba8 {
-                r: 22,
-                g: 27,
-                b: 34,
-                a: 215,
-            },
-        );
+        let expanded_content_top = top_inset;
+        self.status_rect = [0, 0, 0, 0];
+        if expanded_prompt {
+            // Full-screen clean dark backdrop replacing the code panel, handle tab, and "+" button.
+            // The 3D viewer remains slightly visible underneath.
+            fill_rect(
+                &mut img.as_mut(),
+                0,
+                0,
+                view_size.x as i32,
+                view_size.y as i32,
+                rgba8 {
+                    r: 10,
+                    g: 14,
+                    b: 20,
+                    a: 215,
+                },
+            );
+            self.new_rect = [0, 0, 0, 0];
+            let bar_h = (target_pixel_height as i32 * 2 + 24).clamp(76, 108);
+            let button_y0 = top_inset;
+            let button_y1 = button_y0 + bar_h;
+            let right_edge = view_size.x as i32 - 28;
+            let mx1 = right_edge;
+            let mx0 = mx1 - bar_h;
+            let cx1 = mx0 - 16;
+            let cx0 = cx1 - bar_h;
+            self.camera_rect = [cx0, button_y0, cx1, button_y1];
+            self.mic_rect = [mx0, button_y0, mx1, button_y1];
 
-        // Subtle left-edge swipe handle/indicator tab attached to the panel.
-        let tab_h = (view_size.y as i32 / 5).clamp(160, 360);
-        let tab_y0 = (view_size.y as i32 - tab_h) / 2;
-        let tab_y1 = tab_y0 + tab_h;
-        fill_rect(
-            &mut img.as_mut(),
-            0,
-            tab_y0,
-            handle_w,
-            tab_y1,
-            rgba8 {
-                r: 36,
-                g: 46,
-                b: 60,
-                a: 225,
-            },
-        );
-        let bar_w = (handle_w / 6).max(6);
-        let bar_x0 = (handle_w - bar_w) / 2;
-        let bar_pad = tab_h / 5;
-        fill_rect(
-            &mut img.as_mut(),
-            bar_x0,
-            tab_y0 + bar_pad,
-            bar_x0 + bar_w,
-            tab_y1 - bar_pad,
-            rgba8 {
-                r: 130,
-                g: 175,
-                b: 245,
-                a: 245,
-            },
-        );
+            // Camera and mic buttons sit cleanly at the top-right.
+            draw_camera_button(&mut img.as_mut(), cx0, button_y0, cx1, button_y1, bar_h);
+            draw_mic_button(
+                &mut img.as_mut(),
+                mx0,
+                button_y0,
+                mx1,
+                button_y1,
+                bar_h,
+                self.speech_available,
+            );
 
-        // Render syntax-highlighted code using ui::text::View.
-        let mut view = View::new(Borrowed {
-            text: self.source.as_str(),
-            style: &self.style,
-        });
-        view.paint(
-            img.as_mut(),
-            view_size,
-            scale,
-            xy {
-                x: text_left / scale,
-                y: (top_inset - scroll_y) / scale,
-            },
-        );
+            // Optional status label on the top-left beside the buttons.
+            if !status.is_empty() {
+                let status_h = (target_pixel_height as i32 * 2).clamp(48, 72);
+                let sy0 = button_y0 + (bar_h - status_h) / 2;
+                let sy1 = sy0 + status_h;
+                let sx1 = (text_left + status.len() as i32 * approx_char_w + 32).min(cx0 - 16);
+                if sx1 > text_left + 40 {
+                    self.status_rect = [text_left, sy0, sx1, sy1];
+                    fill_rounded_rect(
+                        &mut img.as_mut(),
+                        text_left,
+                        sy0,
+                        sx1,
+                        sy1,
+                        status_h / 2,
+                        rgba8 {
+                            r: 24,
+                            g: 32,
+                            b: 46,
+                            a: 235,
+                        },
+                    );
+                    let mut label_view = text::text(status);
+                    label_view.paint(
+                        img.as_mut(),
+                        view_size,
+                        scale,
+                        xy {
+                            x: (text_left + 20) / scale,
+                            y: (sy0 + (status_h - line_height_px) / 2) / scale,
+                        },
+                    );
+                }
+            }
 
-        // Top-right thumb-sized circular "+" icon button below status bar.
-        let approx_char_w = (target_pixel_height as i32 * 3) / 5;
-        let new_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
-        let new_radius = new_size / 2;
-        let nx1 = view_size.x as i32 - 36;
-        let nx0 = (nx1 - new_size).max(text_left);
-        let ny0 = top_inset;
-        let ny1 = ny0 + new_size;
-        self.new_rect = [nx0, ny0, nx1, ny1];
-        fill_rounded_rect(
-            &mut img.as_mut(),
-            nx0,
-            ny0 + 6,
-            nx1,
-            ny1 + 6,
-            new_radius,
-            rgba8 {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 95,
-            },
-        );
-        fill_rounded_rect(
-            &mut img.as_mut(),
-            nx0,
-            ny0,
-            nx1,
-            ny1,
-            new_radius,
-            rgba8 {
-                r: 46,
-                g: 62,
-                b: 84,
-                a: 245,
-            },
-        );
-        let plus_center_x = (nx0 + nx1) / 2;
-        let plus_center_y = (ny0 + ny1) / 2;
-        let plus_half_len = new_size / 4;
-        let plus_half_thick = (new_size / 22).max(5);
-        let plus_color = rgba8 {
-            r: 235,
-            g: 242,
-            b: 250,
-            a: 255,
-        };
-        fill_rounded_rect(
-            &mut img.as_mut(),
-            plus_center_x - plus_half_len,
-            plus_center_y - plus_half_thick,
-            plus_center_x + plus_half_len,
-            plus_center_y + plus_half_thick,
-            plus_half_thick,
-            plus_color,
-        );
-        fill_rounded_rect(
-            &mut img.as_mut(),
-            plus_center_x - plus_half_thick,
-            plus_center_y - plus_half_len,
-            plus_center_x + plus_half_thick,
-            plus_center_y + plus_half_len,
-            plus_half_thick,
-            plus_color,
-        );
-        let cap_center_fix = scale.iceil(font[0].ascender() as i32) / 2;
+            // Full-screen borderless prompt text flowing directly below the top buttons down to the keyboard.
+            let keyboard_offset = if ime_height_px > 0 {
+                ime_height_px + 20
+            } else {
+                (view_size.y as i32 * 45) / 100
+            };
+            let py0 = button_y1 + 28;
+            let py1 = (view_size.y as i32 - keyboard_offset).max(py0 + bar_h);
+            let px0 = 28;
+            let px1 = view_size.x as i32 - 28;
+            self.prompt_rect = [px0, py0, px1, py1];
+
+            let display_text = format!("{prompt}|");
+            let max_chars = ((px1 - px0) / approx_char_w.max(1)).max(12) as usize;
+            let wrapped = wrap_text_lines(&display_text, max_chars);
+            let max_lines = ((py1 - py0) / line_height_px.max(1)).max(1) as usize;
+            let start = wrapped.len().saturating_sub(max_lines);
+            let visible = wrapped[start..].join("\n");
+            let mut prompt_view = text::text(&visible);
+            prompt_view.paint(
+                img.as_mut(),
+                view_size,
+                scale,
+                xy {
+                    x: px0 / scale,
+                    y: py0 / scale,
+                },
+            );
+
+            premultiply_alpha(&mut img.as_mut());
+            self.cached_size = view_size;
+            self.cached_scroll_y = scroll_y;
+            self.cached_status = status.to_string();
+            self.cached_prompt = prompt.to_string();
+            self.cached_has_key = has_key;
+            self.cached_prompt_focused = prompt_focused;
+            self.cached_ime_height_px = ime_height_px;
+            self.cached_image = Some(img);
+            return;
+        } else {
+            // Translucent dark slate code panel starting immediately right of the handle edge.
+            fill_rect(
+                &mut img.as_mut(),
+                handle_w,
+                0,
+                view_size.x as i32,
+                view_size.y as i32,
+                rgba8 {
+                    r: 22,
+                    g: 27,
+                    b: 34,
+                    a: 215,
+                },
+            );
+
+            // Subtle left-edge swipe handle/indicator tab attached to the panel.
+            let tab_h = (view_size.y as i32 / 5).clamp(160, 360);
+            let tab_y0 = (view_size.y as i32 - tab_h) / 2;
+            let tab_y1 = tab_y0 + tab_h;
+            fill_rect(
+                &mut img.as_mut(),
+                0,
+                tab_y0,
+                handle_w,
+                tab_y1,
+                rgba8 {
+                    r: 36,
+                    g: 46,
+                    b: 60,
+                    a: 225,
+                },
+            );
+            let bar_w = (handle_w / 6).max(6);
+            let bar_x0 = (handle_w - bar_w) / 2;
+            let bar_pad = tab_h / 5;
+            fill_rect(
+                &mut img.as_mut(),
+                bar_x0,
+                tab_y0 + bar_pad,
+                bar_x0 + bar_w,
+                tab_y1 - bar_pad,
+                rgba8 {
+                    r: 130,
+                    g: 175,
+                    b: 245,
+                    a: 245,
+                },
+            );
+
+            // Render syntax-highlighted code using ui::text::View.
+            let mut view = View::new(Borrowed {
+                text: self.source.as_str(),
+                style: &self.style,
+            });
+            view.paint(
+                img.as_mut(),
+                view_size,
+                scale,
+                xy {
+                    x: text_left / scale,
+                    y: (top_inset - scroll_y) / scale,
+                },
+            );
+
+            // Top-right thumb-sized circular "+" icon button below status bar.
+            let new_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+            let new_radius = new_size / 2;
+            let nx1 = view_size.x as i32 - 36;
+            let nx0 = (nx1 - new_size).max(text_left);
+            let ny0 = top_inset;
+            let ny1 = ny0 + new_size;
+            self.new_rect = [nx0, ny0, nx1, ny1];
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                nx0,
+                ny0 + 6,
+                nx1,
+                ny1 + 6,
+                new_radius,
+                rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 95,
+                },
+            );
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                nx0,
+                ny0,
+                nx1,
+                ny1,
+                new_radius,
+                rgba8 {
+                    r: 46,
+                    g: 62,
+                    b: 84,
+                    a: 245,
+                },
+            );
+            let plus_center_x = (nx0 + nx1) / 2;
+            let plus_center_y = (ny0 + ny1) / 2;
+            let plus_half_len = new_size / 4;
+            let plus_half_thick = (new_size / 22).max(5);
+            let plus_color = rgba8 {
+                r: 235,
+                g: 242,
+                b: 250,
+                a: 255,
+            };
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                plus_center_x - plus_half_len,
+                plus_center_y - plus_half_thick,
+                plus_center_x + plus_half_len,
+                plus_center_y + plus_half_thick,
+                plus_half_thick,
+                plus_color,
+            );
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                plus_center_x - plus_half_thick,
+                plus_center_y - plus_half_len,
+                plus_center_x + plus_half_thick,
+                plus_center_y + plus_half_len,
+                plus_half_thick,
+                plus_color,
+            );
+        }
 
         // Bottom prompt bar / Material 3 pill button comfortably above Android's navigation bar.
         // When the keyboard is open (prompt_focused), expand the prompt box to fill the space
@@ -401,17 +539,13 @@ impl CodeOverlay {
         } else {
             bottom_inset
         };
-        let py1 = (view_size.y as i32 - keyboard_offset).max(top_inset + bar_h + 24);
-        let py0 = if prompt_focused && has_key {
-            (ny1 + 24).min(py1 - bar_h)
+        let py1 = (view_size.y as i32 - keyboard_offset).max(expanded_content_top + bar_h + 24);
+        let py0 = if expanded_prompt {
+            expanded_content_top.min(py1 - bar_h)
         } else {
             (py1 - bar_h).max(top_inset)
         };
-        let radius = if prompt_focused && has_key {
-            32
-        } else {
-            bar_h / 2
-        };
+        let radius = if expanded_prompt { 32 } else { bar_h / 2 };
         let button_y0 = py1 - bar_h;
         let button_y1 = py1;
         let pill_text_y = (py0 + bar_h / 2 - cap_center_fix - (line_height_px - target_pixel_height as i32) / 2) / scale;
@@ -674,6 +808,7 @@ impl CodeOverlay {
             let sy0 = (sy1 - status_h).max(0);
             let sx1 = (text_left + status.len() as i32 * (target_pixel_height as i32 * 3 / 5) + 32)
                 .min(view_size.x as i32 - 28);
+            self.status_rect = [text_left, sy0, sx1, sy1];
             fill_rounded_rect(
                 &mut img.as_mut(),
                 text_left,
@@ -700,6 +835,7 @@ impl CodeOverlay {
             );
         }
 
+        premultiply_alpha(&mut img.as_mut());
         self.cached_size = view_size;
         self.cached_scroll_y = scroll_y;
         self.cached_status = status.to_string();
@@ -709,6 +845,160 @@ impl CodeOverlay {
         self.cached_ime_height_px = ime_height_px;
         self.cached_image = Some(img);
     }
+}
+
+fn premultiply_alpha(target: &mut Image<&mut [rgba8]>) {
+    for pixel in target.data.iter_mut() {
+        let alpha = pixel.a as u16;
+        if alpha == 0 {
+            pixel.r = 0;
+            pixel.g = 0;
+            pixel.b = 0;
+        } else if alpha < 255 {
+            pixel.r = ((pixel.r as u16 * alpha + 127) / 255) as u8;
+            pixel.g = ((pixel.g as u16 * alpha + 127) / 255) as u8;
+            pixel.b = ((pixel.b as u16 * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
+fn draw_camera_button(
+    target: &mut Image<&mut [rgba8]>,
+    cx0: i32,
+    button_y0: i32,
+    cx1: i32,
+    button_y1: i32,
+    bar_h: i32,
+) {
+    fill_rounded_rect(
+        target,
+        cx0,
+        button_y0 + 4,
+        cx1,
+        button_y1 + 4,
+        bar_h / 2,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 90,
+        },
+    );
+    fill_rounded_rect(
+        target,
+        cx0,
+        button_y0,
+        cx1,
+        button_y1,
+        bar_h / 2,
+        rgba8 {
+            r: 46,
+            g: 125,
+            b: 92,
+            a: 250,
+        },
+    );
+    let cam_cx = (cx0 + cx1) / 2;
+    let cam_cy = (button_y0 + button_y1) / 2 + 2;
+    let body_hw = (bar_h / 4).max(16);
+    let body_hh = (bar_h / 6).max(11);
+    let icon_white = rgba8 {
+        r: 245,
+        g: 248,
+        b: 252,
+        a: 255,
+    };
+    let cam_lens_bg = rgba8 {
+        r: 46,
+        g: 125,
+        b: 92,
+        a: 255,
+    };
+    fill_rounded_rect(
+        target,
+        cam_cx - body_hw / 2,
+        cam_cy - body_hh - 6,
+        cam_cx + body_hw / 2,
+        cam_cy - body_hh + 4,
+        4,
+        icon_white,
+    );
+    fill_rounded_rect(
+        target,
+        cam_cx - body_hw,
+        cam_cy - body_hh,
+        cam_cx + body_hw,
+        cam_cy + body_hh,
+        6,
+        icon_white,
+    );
+    let outer_r = (body_hh - 3).max(6);
+    fill_rounded_rect(
+        target,
+        cam_cx - outer_r,
+        cam_cy - outer_r,
+        cam_cx + outer_r,
+        cam_cy + outer_r,
+        outer_r,
+        cam_lens_bg,
+    );
+    let inner_r = (outer_r / 2).max(3);
+    fill_rounded_rect(
+        target,
+        cam_cx - inner_r,
+        cam_cy - inner_r,
+        cam_cx + inner_r,
+        cam_cy + inner_r,
+        inner_r,
+        icon_white,
+    );
+}
+
+fn draw_mic_button(
+    target: &mut Image<&mut [rgba8]>,
+    mx0: i32,
+    button_y0: i32,
+    mx1: i32,
+    button_y1: i32,
+    bar_h: i32,
+    speech_available: bool,
+) {
+    let mic_bg = if speech_available {
+        rgba8 {
+            r: 56,
+            g: 132,
+            b: 244,
+            a: 250,
+        }
+    } else {
+        rgba8 {
+            r: 58,
+            g: 66,
+            b: 80,
+            a: 215,
+        }
+    };
+    fill_rounded_rect(
+        target,
+        mx0,
+        button_y0 + 4,
+        mx1,
+        button_y1 + 4,
+        bar_h / 2,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 90,
+        },
+    );
+    fill_rounded_rect(target, mx0, button_y0, mx1, button_y1, bar_h / 2, mic_bg);
+    draw_mic_icon(
+        target,
+        (mx0 + mx1) / 2,
+        (button_y0 + button_y1) / 2,
+        bar_h / 2,
+    );
 }
 
 fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {

@@ -517,7 +517,7 @@ fn send_chat_completion(
     Ok((code, used_model))
 }
 
-fn extract_code_block(content: &str) -> Option<String> {
+pub fn extract_code_block(content: &str) -> Option<String> {
     let start_marker = if let Some(idx) = content.find("```ulam") {
         idx + "```ulam".len()
     } else if let Some(idx) = content.find("```") {

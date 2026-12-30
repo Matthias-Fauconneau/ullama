@@ -2,6 +2,8 @@ package io.github.matthias_fauconneau.ullama;
 
 import android.app.NativeActivity;
 import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -47,6 +49,7 @@ public class UllamaActivity extends NativeActivity
     private static native void nativeOnImageCaptured(byte[] jpegBytes);
     private static native void nativeOnImageCancel();
     private static native void nativeOnImeHeightChanged(int heightPx);
+    private static native void nativeOnClipboardText(String text);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -195,6 +198,36 @@ public class UllamaActivity extends NativeActivity
     public void launchCameraCapture() {
         pendingAction = 3;
         runOnUiThread(this);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            String text = readClipboardText();
+            if (text != null && !text.isEmpty()) {
+                nativeOnClipboardText(text);
+            }
+        }
+    }
+
+    public String readClipboardText() {
+        try {
+            ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null || !clipboard.hasPrimaryClip()) {
+                return "";
+            }
+            ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return "";
+            }
+            CharSequence text = clip.getItemAt(0).coerceToText(this);
+            return text != null ? text.toString() : "";
+        } catch (Exception e) {
+            Log.w("ullama", "Failed to read clipboard", e);
+            return "";
+        }
     }
 
     @Override
