@@ -33,14 +33,23 @@ fn main(seed: int) -> Surface {
 }
 "#;
 
-static JNI_BRIDGE: OnceLock<(Mutex<mpsc::Sender<BackgroundEvent>>, std::os::fd::OwnedFd)> =
-    OnceLock::new();
+static JNI_BRIDGE: OnceLock<
+    Mutex<Option<(mpsc::Sender<BackgroundEvent>, std::os::fd::OwnedFd)>>,
+> = OnceLock::new();
+
+fn set_jni_bridge(tx: mpsc::Sender<BackgroundEvent>, trigger: std::os::fd::OwnedFd) {
+    let slot = JNI_BRIDGE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((tx, trigger));
+    }
+}
 
 fn send_from_jni(event: BackgroundEvent) {
-    if let Some((tx, trigger)) = JNI_BRIDGE.get() {
-        if let Ok(tx) = tx.lock() {
-            let _ = tx.send(event);
-        }
+    if let Some(slot) = JNI_BRIDGE.get()
+        && let Ok(guard) = slot.lock()
+        && let Some((tx, trigger)) = guard.as_ref()
+    {
+        let _ = tx.send(event);
         let _ = ui::trigger(trigger);
     }
 }
@@ -1021,7 +1030,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let trigger_for_widget = trigger.try_clone()?;
     let trigger_for_jni = trigger.try_clone()?;
     let (bg_tx, bg_rx) = mpsc::channel();
-    let _ = JNI_BRIDGE.set((Mutex::new(bg_tx.clone()), trigger_for_jni));
+    set_jni_bridge(bg_tx.clone(), trigger_for_jni);
 
     let mut api_key = openrouter::load_api_key(&data_dir);
     let mut gemini_api_key = gemini::load_api_key(&data_dir);
