@@ -3497,19 +3497,19 @@ dependencies = [
 [[package]]
 name = "vulkano-spirv"
 version = "0.0.0"
-source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#065de855d2b93da85ac0aeb0f467baaf83e63202"
+source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#ac71059825f1b30c8c2c6e2109dbd44c5f003374"
 dependencies = [
  "bytemuck",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 1.0.109",
  "vulkano",
 ]
 
 [[package]]
 name = "vulkano-spirv-fingerprint"
 version = "0.0.0"
-source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#065de855d2b93da85ac0aeb0f467baaf83e63202"
+source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#ac71059825f1b30c8c2c6e2109dbd44c5f003374"
 dependencies = [
  "vulkano",
 ]
