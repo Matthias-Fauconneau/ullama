@@ -320,39 +320,24 @@ impl CodeOverlay {
                 self.speech_available,
             );
 
-            // Optional status label on the top-left beside the buttons.
+            // Optional status label / icon button on the top-left beside the buttons.
             if !status.is_empty() {
                 let status_h = (target_pixel_height as i32 * 2).clamp(48, 72);
                 let sy0 = button_y0 + (bar_h - status_h) / 2;
                 let sy1 = sy0 + status_h;
-                let sx1 = (text_left + status.len() as i32 * approx_char_w + 32).min(cx0 - 16);
-                if sx1 > text_left + 40 {
-                    self.status_rect = [text_left, sy0, sx1, sy1];
-                    fill_rounded_rect(
-                        &mut img.as_mut(),
-                        text_left,
-                        sy0,
-                        sx1,
-                        sy1,
-                        status_h / 2,
-                        rgba8 {
-                            r: 24,
-                            g: 32,
-                            b: 46,
-                            a: 235,
-                        },
-                    );
-                    let mut label_view = text::text(status);
-                    label_view.paint(
-                        img.as_mut(),
-                        view_size,
-                        scale,
-                        xy {
-                            x: (text_left + 20) / scale,
-                            y: (sy0 + (status_h - line_height_px) / 2) / scale,
-                        },
-                    );
-                }
+                let max_sx1 = cx0 - 16;
+                self.status_rect = draw_status_pill(
+                    &mut img.as_mut(),
+                    view_size,
+                    scale,
+                    line_height_px,
+                    text_left,
+                    sy0,
+                    sy1,
+                    max_sx1,
+                    approx_char_w,
+                    status,
+                );
             }
 
             // Full-screen borderless prompt text flowing directly below the top buttons down to the keyboard.
@@ -795,37 +780,23 @@ impl CodeOverlay {
             draw_mic_icon(&mut img.as_mut(), (mx0 + mx1) / 2, (button_y0 + button_y1) / 2, bar_h / 2);
         }
 
-        // Optional status line right above the prompt bar.
+        // Optional status line / icon button right above the prompt bar.
         if !status.is_empty() {
             let status_h = (target_pixel_height as i32 * 2).clamp(48, 72);
             let sy1 = py0 - 16;
             let sy0 = (sy1 - status_h).max(0);
-            let sx1 = (text_left + status.len() as i32 * (target_pixel_height as i32 * 3 / 5) + 32)
-                .min(view_size.x as i32 - 28);
-            self.status_rect = [text_left, sy0, sx1, sy1];
-            fill_rounded_rect(
+            let max_sx1 = view_size.x as i32 - 28;
+            self.status_rect = draw_status_pill(
                 &mut img.as_mut(),
-                text_left,
-                sy0,
-                sx1,
-                sy1,
-                status_h / 2,
-                rgba8 {
-                    r: 20,
-                    g: 24,
-                    b: 32,
-                    a: 225,
-                },
-            );
-            let mut label_view = text::text(status);
-            label_view.paint(
-                img.as_mut(),
                 view_size,
                 scale,
-                xy {
-                    x: (text_left + 20) / scale,
-                    y: (sy0 + (status_h - line_height_px) / 2) / scale,
-                },
+                line_height_px,
+                text_left,
+                sy0,
+                sy1,
+                max_sx1,
+                approx_char_w,
+                status,
             );
         }
 
@@ -839,6 +810,186 @@ impl CodeOverlay {
         self.cached_ime_height_px = ime_height_px;
         self.cached_image = Some(img);
     }
+}
+
+/// Draws either a child-friendly, zero-text "hourglass -> key" fallback button for
+/// HTTP 429 rate-limit errors, or a compact status pill for other diagnostic messages.
+#[allow(clippy::too_many_arguments)]
+fn draw_status_pill(
+    target: &mut Image<&mut [rgba8]>,
+    view_size: size,
+    scale: Ratio,
+    line_height_px: i32,
+    x0: i32,
+    y0: i32,
+    y1: i32,
+    max_x1: i32,
+    approx_char_w: i32,
+    status: &str,
+) -> [i32; 4] {
+    let status_h = (y1 - y0).max(1);
+    if status.contains("429") {
+        let pill_w = (status_h * 3 + 24).min(max_x1 - x0);
+        if pill_w <= status_h {
+            return [0, 0, 0, 0];
+        }
+        let x1 = x0 + pill_w;
+        let cy = (y0 + y1) / 2;
+        let icon_r = (status_h as f32 * 0.36) as i32;
+        // Subtle shadow + warm amber pill signaling "daily limit -> tap to add key".
+        fill_rounded_rect(
+            target,
+            x0,
+            y0 + 4,
+            x1,
+            y1 + 4,
+            status_h / 2,
+            rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 90,
+            },
+        );
+        fill_rounded_rect(
+            target,
+            x0,
+            y0,
+            x1,
+            y1,
+            status_h / 2,
+            rgba8 {
+                r: 230,
+                g: 138,
+                b: 28,
+                a: 245,
+            },
+        );
+        let white = rgba8 {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let cx_left = x0 + pill_w / 4;
+        let cx_mid = x0 + pill_w / 2;
+        let cx_right = x0 + (pill_w * 3) / 4;
+        draw_hourglass_icon(target, cx_left, cy, icon_r, white);
+        draw_arrow_right_icon(target, cx_mid, cy, (icon_r * 4) / 5, white);
+        draw_key_icon(target, cx_right, cy, icon_r, white);
+        return [x0, y0, x1, y1];
+    }
+
+    let x1 = (x0 + status.len() as i32 * approx_char_w + 32).min(max_x1);
+    if x1 <= x0 + 40 {
+        return [0, 0, 0, 0];
+    }
+    fill_rounded_rect(
+        target,
+        x0,
+        y0,
+        x1,
+        y1,
+        status_h / 2,
+        rgba8 {
+            r: 24,
+            g: 32,
+            b: 46,
+            a: 235,
+        },
+    );
+    let mut label_view = text::text(status);
+    label_view.paint(
+        target.as_mut(),
+        view_size,
+        scale,
+        xy {
+            x: (x0 + 20) / scale,
+            y: (y0 + (status_h - line_height_px) / 2) / scale,
+        },
+    );
+    [x0, y0, x1, y1]
+}
+
+fn draw_hourglass_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let thick = (r / 5).max(2);
+    let half_w = (r * 3) / 4;
+    // Top & bottom caps
+    fill_rounded_rect(target, cx - half_w, cy - r, cx + half_w, cy - r + thick, thick / 2, color);
+    fill_rounded_rect(target, cx - half_w, cy + r - thick, cx + half_w, cy + r, thick / 2, color);
+    // Tapering bulbs drawn as horizontal bands
+    let steps = (r - thick).max(2);
+    for i in 0..steps {
+        let t = i as f32 / steps as f32; // 0 at cap, 1 at waist
+        let hw = ((half_w as f32 * (1.0 - t * 0.78)).round() as i32).max(thick);
+        let y_top = cy - r + thick + i;
+        let y_bot = cy + r - thick - i;
+        // Hollow outline on upper bulb, filled sand on lower bulb
+        fill_rect(target, cx - hw, y_top, cx - hw + thick, y_top + 1, color);
+        fill_rect(target, cx + hw - thick, y_top, cx + hw, y_top + 1, color);
+        if i < steps * 2 / 3 {
+            fill_rect(target, cx - hw, y_bot, cx + hw, y_bot + 1, color);
+        } else {
+            fill_rect(target, cx - hw, y_bot, cx - hw + thick, y_bot + 1, color);
+            fill_rect(target, cx + hw - thick, y_bot, cx + hw, y_bot + 1, color);
+        }
+    }
+}
+
+fn draw_arrow_right_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let thick = (r / 4).max(2);
+    let half_t = (thick / 2).max(1);
+    fill_rounded_rect(target, cx - r, cy - half_t, cx + r, cy + half_t, half_t, color);
+    let head = (r * 2) / 3;
+    for i in 0..head {
+        let x = cx + r - i;
+        fill_rect(target, x - thick / 2, cy - i - half_t, x + thick / 2 + 1, cy - i + half_t, color);
+        fill_rect(target, x - thick / 2, cy + i - half_t, x + thick / 2 + 1, cy + i + half_t, color);
+    }
+}
+
+fn draw_key_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let thick = (r / 4).max(2);
+    let ring_r = (r * 5) / 10;
+    let ring_cx = cx - r / 2;
+    // Key ring (circle SDF outline)
+    let w = target.size.x as i32;
+    let h = target.size.y as i32;
+    let stride = target.stride as usize;
+    let x0 = (ring_cx - ring_r - 1).clamp(0, w);
+    let x1 = (ring_cx + ring_r + 2).clamp(0, w);
+    let y0 = (cy - ring_r - 1).clamp(0, h);
+    let y1 = (cy + ring_r + 2).clamp(0, h);
+    let outer = ring_r as f32;
+    let inner = (ring_r - thick).max(1) as f32;
+    for y in y0..y1 {
+        let dy = (y - cy) as f32;
+        let row = y as usize * stride;
+        for x in x0..x1 {
+            let dx = (x - ring_cx) as f32;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= outer && dist >= inner {
+                target.data[row + x as usize] = color;
+            }
+        }
+    }
+    // Shaft extending right
+    let shaft_x0 = ring_cx + ring_r - 1;
+    let shaft_x1 = cx + r;
+    let half_t = (thick / 2).max(1);
+    fill_rounded_rect(target, shaft_x0, cy - half_t, shaft_x1, cy + half_t, half_t, color);
+    // Two little teeth pointing down
+    let tooth_w = thick.max(2);
+    let tooth_h = (r * 2) / 5;
+    fill_rect(target, shaft_x1 - tooth_w, cy, shaft_x1, cy + tooth_h, color);
+    fill_rect(
+        target,
+        shaft_x1 - tooth_w * 3,
+        cy,
+        shaft_x1 - tooth_w * 2,
+        cy + (tooth_h * 3) / 4,
+        color,
+    );
 }
 
 fn premultiply_alpha(target: &mut Image<&mut [rgba8]>) {
