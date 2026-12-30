@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine as _, engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD}};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -116,7 +116,8 @@ pub fn wait_for_oauth_callback(listener: std::net::TcpListener) -> Result<String
             let body = "<!doctype html><html><body style='margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#161b22;'>\
                  <a href='intent://auth/openrouter#Intent;scheme=ullama;package=io.github.matthias_fauconneau.ullama;end' \
                  style='display:flex;align-items:center;justify-content:center;width:120px;height:120px;border-radius:60px;background:#238636;color:#fff;font-size:64px;text-decoration:none;'>&#10003;</a>\
-                 <script>window.location.replace('intent://auth/openrouter#Intent;scheme=ullama;package=io.github.matthias_fauconneau.ullama;end');</script>\
+                 <iframe style='display:none' src='intent://auth/openrouter#Intent;scheme=ullama;package=io.github.matthias_fauconneau.ullama;end'></iframe>\
+                 <script>setTimeout(function(){window.close();},400);</script>\
                  </body></html>";
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -337,9 +338,28 @@ fn truncate_for_display(text: &str, max_chars: usize) -> String {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlData },
+}
+
+#[derive(Serialize)]
+struct ImageUrlData {
+    url: String,
+}
+
+#[derive(Serialize)]
 struct ChatMessage<'a> {
     role: &'a str,
-    content: String,
+    content: MessageContent,
 }
 
 #[derive(Serialize)]
@@ -365,35 +385,85 @@ struct ChatResponse {
     model: Option<String>,
 }
 
+const SYSTEM_PROMPT: &str = "You are an expert in the ulam procedural 3D modeling language. \
+Return ONLY the complete updated ulam source code inside a single ```ulam ... ``` fenced code block. \
+Preserve `fn main(seed: int) -> Surface` and all valid helper functions.";
+
 pub fn edit_ulam_model(
     api_key: &str,
     current_source: &str,
     user_prompt: &str,
 ) -> Result<(String, String), String> {
-    let system_prompt = "You are an expert in the ulam procedural 3D modeling language. \
-Return ONLY the complete updated ulam source code inside a single ```ulam ... ``` fenced code block. \
-Preserve `fn main(seed: int) -> Surface` and all valid helper functions.";
-
     let user_content = format!(
         "Current ulam script:\n```ulam\n{current_source}\n```\n\nRequested edit:\n{user_prompt}"
     );
-
     let payload = ChatRequest {
         model: PRIMARY_MODEL,
         models: [PRIMARY_MODEL, FALLBACK_MODEL],
         messages: vec![
             ChatMessage {
                 role: "system",
-                content: system_prompt.to_string(),
+                content: MessageContent::Text(SYSTEM_PROMPT.to_string()),
             },
             ChatMessage {
                 role: "user",
-                content: user_content,
+                content: MessageContent::Text(user_content),
             },
         ],
     };
+    send_chat_completion(
+        "https://openrouter.ai/api/v1/chat/completions",
+        api_key,
+        payload,
+    )
+}
 
-    let response = match ureq::post("https://openrouter.ai/api/v1/chat/completions")
+pub fn edit_ulam_model_with_image(
+    api_key: &str,
+    current_source: &str,
+    user_prompt: &str,
+    jpeg_bytes: &[u8],
+) -> Result<(String, String), String> {
+    let encoded_image = BASE64_STANDARD.encode(jpeg_bytes);
+    let prompt_text = format!(
+        "Current ulam script:\n```ulam\n{current_source}\n```\n\n\
+         Look at the attached photo and update the ulam script to match it.\n\
+         Additional instruction: {user_prompt}"
+    );
+    let payload = ChatRequest {
+        model: PRIMARY_MODEL,
+        models: [PRIMARY_MODEL, FALLBACK_MODEL],
+        messages: vec![
+            ChatMessage {
+                role: "system",
+                content: MessageContent::Text(SYSTEM_PROMPT.to_string()),
+            },
+            ChatMessage {
+                role: "user",
+                content: MessageContent::Parts(vec![
+                    ContentPart::Text { text: prompt_text },
+                    ContentPart::ImageUrl {
+                        image_url: ImageUrlData {
+                            url: format!("data:image/jpeg;base64,{encoded_image}"),
+                        },
+                    },
+                ]),
+            },
+        ],
+    };
+    send_chat_completion(
+        "https://openrouter.ai/api/v1/chat/completions",
+        api_key,
+        payload,
+    )
+}
+
+fn send_chat_completion(
+    endpoint: &str,
+    api_key: &str,
+    payload: ChatRequest<'_>,
+) -> Result<(String, String), String> {
+    let response = match ureq::post(endpoint)
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Content-Type", "application/json")
         .set("HTTP-Referer", "https://github.com/Matthias-Fauconneau/ullama")
@@ -653,5 +723,30 @@ mod tests {
         assert!(!is_retryable_exchange_error(
             "OpenRouter key exchange failed: HTTP 400: {\"error\":{\"message\":\"Invalid code\"}}"
         ));
+    }
+
+    #[test]
+    fn multimodal_payload_encodes_jpeg_data_uri() {
+        let encoded = BASE64_STANDARD.encode([0xFFu8, 0xD8, 0xFF, 0xE0]);
+        let payload = ChatRequest {
+            model: PRIMARY_MODEL,
+            models: [PRIMARY_MODEL, FALLBACK_MODEL],
+            messages: vec![ChatMessage {
+                role: "user",
+                content: MessageContent::Parts(vec![
+                    ContentPart::Text {
+                        text: "recreate".to_string(),
+                    },
+                    ContentPart::ImageUrl {
+                        image_url: ImageUrlData {
+                            url: format!("data:image/jpeg;base64,{encoded}"),
+                        },
+                    },
+                ]),
+            }],
+        };
+        let json = serde_json::to_string(&payload).expect("serialize multimodal payload");
+        assert!(json.contains("\"type\":\"image_url\""));
+        assert!(json.contains(&format!("data:image/jpeg;base64,{encoded}")));
     }
 }

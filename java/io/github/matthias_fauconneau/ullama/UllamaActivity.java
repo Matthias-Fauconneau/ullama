@@ -4,7 +4,9 @@ import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.speech.RecognizerIntent;
 import android.text.Editable;
 import android.text.InputType;
@@ -16,17 +18,19 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 
 public class UllamaActivity extends NativeActivity
     implements TextWatcher, TextView.OnEditorActionListener, Runnable {
     public static final int SPEECH_REQUEST_CODE = 1001;
+    public static final int CAMERA_REQUEST_CODE = 1002;
     public static final String ACTION_SPEECH_RESULT =
         "io.github.matthias_fauconneau.ullama.SPEECH_RESULT";
 
     private EditText hiddenInput;
     private boolean updatingText = false;
-    private int pendingAction = 0; // 0 = hide kb, 1 = show kb, 2 = start speech
+    private int pendingAction = 0; // 0 = hide kb, 1 = show kb, 2 = start speech, 3 = capture photo
     private String pendingText = "";
 
     static {
@@ -37,6 +41,8 @@ public class UllamaActivity extends NativeActivity
     private static native void nativeOnPromptSubmit(String text);
     private static native void nativeOnSpeechResult(String text);
     private static native void nativeOnSpeechCancel();
+    private static native void nativeOnImageCaptured(byte[] jpegBytes);
+    private static native void nativeOnImageCancel();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,6 +100,16 @@ public class UllamaActivity extends NativeActivity
 
     @Override
     public void run() {
+        if (pendingAction == 3) {
+            try {
+                Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                startActivityForResult(intent, CAMERA_REQUEST_CODE);
+            } catch (Exception e) {
+                Log.e("ullama", "Failed to start camera capture", e);
+                nativeOnImageCancel();
+            }
+            return;
+        }
         if (pendingAction == 2) {
             try {
                 Intent callbackIntent = new Intent(this, UllamaActivity.class);
@@ -160,6 +176,11 @@ public class UllamaActivity extends NativeActivity
         runOnUiThread(this);
     }
 
+    public void launchCameraCapture() {
+        pendingAction = 3;
+        runOnUiThread(this);
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -193,6 +214,22 @@ public class UllamaActivity extends NativeActivity
                 }
             }
             nativeOnSpeechCancel();
+            return;
+        }
+        if (requestCode == CAMERA_REQUEST_CODE) {
+            if (resultCode == RESULT_OK && data != null && data.getExtras() != null) {
+                Object rawBitmap = data.getExtras().get("data");
+                if (rawBitmap instanceof Bitmap) {
+                    Bitmap bitmap = (Bitmap) rawBitmap;
+                    ByteArrayOutputStream output = new ByteArrayOutputStream();
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output);
+                    byte[] jpegBytes = output.toByteArray();
+                    Log.i("ullama", "camera captured JPEG bytes=" + jpegBytes.length);
+                    nativeOnImageCaptured(jpegBytes);
+                    return;
+                }
+            }
+            nativeOnImageCancel();
         }
     }
 }

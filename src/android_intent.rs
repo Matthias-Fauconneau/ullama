@@ -261,3 +261,15 @@ pub fn start_speech_recognition(app: &AndroidApp, prompt: &str) -> Result<(), St
     })
     .map_err(|err| format!("failed to start speech recognition: {err}"))
 }
+
+pub fn start_camera_capture(app: &AndroidApp) -> Result<(), String> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let _ = env.call_method(&activity, jni_str!("launchCameraCapture"), jni_sig!("()V"), &[]);
+        let _ = activity.into_raw();
+        Ok(())
+    })
+    .map_err(|err| format!("failed to start camera capture: {err}"))
+}

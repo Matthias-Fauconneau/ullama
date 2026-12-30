@@ -89,6 +89,32 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     send_from_jni(BackgroundEvent::SpeechCancel);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnImageCaptured(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    jpeg_array: jni::objects::JByteArray<'_>,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        let len = jpeg_array.len(env)?;
+        if len > 0 {
+            let mut buffer = vec![0i8; len];
+            jpeg_array.get_region(env, 0, &mut buffer)?;
+            let bytes = buffer.into_iter().map(|b| b as u8).collect();
+            send_from_jni(BackgroundEvent::ImageCaptured(bytes));
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnImageCancel(
+    _env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+) {
+    send_from_jni(BackgroundEvent::ImageCancel);
+}
+
 enum BackgroundEvent {
     GlbReady(PathBuf),
     ScriptUpdated { source: String, path: PathBuf },
@@ -97,6 +123,8 @@ enum BackgroundEvent {
     PromptSubmit(String),
     SpeechResult(String),
     SpeechCancel,
+    ImageCaptured(Vec<u8>),
+    ImageCancel,
     Status(String),
     Error(String),
 }
@@ -374,6 +402,13 @@ impl UllamaWidget {
         if prompt.is_empty() || self.llm_busy {
             return;
         }
+        self.submit_request(prompt, None);
+    }
+
+    fn submit_request(&mut self, prompt: String, image_jpeg: Option<Vec<u8>>) {
+        if self.llm_busy {
+            return;
+        }
         let Some(api_key) = self.api_key.clone() else {
             self.start_openrouter_oauth();
             return;
@@ -397,7 +432,16 @@ impl UllamaWidget {
         let glb_path = script_path.with_extension("glb");
 
         std::thread::spawn(move || {
-            match openrouter::edit_ulam_model(&api_key, &current_source, &prompt) {
+            let result = match image_jpeg {
+                Some(jpeg_bytes) => openrouter::edit_ulam_model_with_image(
+                    &api_key,
+                    &current_source,
+                    &prompt,
+                    &jpeg_bytes,
+                ),
+                None => openrouter::edit_ulam_model(&api_key, &current_source, &prompt),
+            };
+            match result {
                 Ok((new_source, used_model)) => {
                     if let Err(err) = std::fs::write(&script_path, &new_source) {
                         let _ = tx.send(BackgroundEvent::Error(format!("write failed: {err}")));
@@ -556,6 +600,23 @@ impl Widget for UllamaWidget {
                             need_paint = true;
                         }
                     }
+                    BackgroundEvent::ImageCaptured(jpeg_bytes) => {
+                        log::info!("Sending captured photo ({} bytes) to VLM", jpeg_bytes.len());
+                        let prompt = if self.prompt.trim().is_empty() {
+                            "Recreate the main object in this photo as a colorful procedural 3D ulam model."
+                                .to_string()
+                        } else {
+                            self.prompt.trim().to_string()
+                        };
+                        self.submit_request(prompt, Some(jpeg_bytes));
+                        need_paint = true;
+                    }
+                    BackgroundEvent::ImageCancel => {
+                        if self.status == "Camera..." {
+                            self.status.clear();
+                            need_paint = true;
+                        }
+                    }
                     BackgroundEvent::Status(msg) => {
                         self.status = msg;
                         need_paint = true;
@@ -627,6 +688,20 @@ impl Widget for UllamaWidget {
                             trigger_clone,
                         );
                     }
+                }
+                return Ok(true);
+            }
+
+            if is_open
+                && *state != 0
+                && self.api_key.is_some()
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_camera_hit(size, self.open_progress, position.x, position.y)
+            {
+                if let Err(err) = android_intent::start_camera_capture(&self.android_app) {
+                    self.status = format!("Camera unavailable: {err}");
+                } else {
+                    self.status = "Camera...".to_string();
                 }
                 return Ok(true);
             }

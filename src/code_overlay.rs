@@ -52,6 +52,7 @@ pub struct CodeOverlay {
     handle_width: i32,
     prompt_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
     mic_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
+    camera_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
     new_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
     speech_available: bool,
 }
@@ -76,6 +77,7 @@ impl CodeOverlay {
             handle_width: 48,
             prompt_rect: [0, 0, 0, 0],
             mic_rect: [0, 0, 0, 0],
+            camera_rect: [0, 0, 0, 0],
             new_rect: [0, 0, 0, 0],
             speech_available,
         }
@@ -127,6 +129,18 @@ impl CodeOverlay {
             && local_x <= self.mic_rect[2] + pad
             && y >= self.mic_rect[1] - pad
             && y <= self.mic_rect[3] + pad
+    }
+
+    pub fn is_camera_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if self.camera_rect[2] <= self.camera_rect[0] {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let pad = 20;
+        local_x >= self.camera_rect[0] - pad
+            && local_x <= self.camera_rect[2] + pad
+            && y >= self.camera_rect[1] - pad
+            && y <= self.camera_rect[3] + pad
     }
 
     pub fn is_new_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
@@ -405,6 +419,7 @@ impl CodeOverlay {
                 },
             );
             self.mic_rect = [0, 0, 0, 0];
+            self.camera_rect = [0, 0, 0, 0];
             let mut prompt_view = text::text(display_text);
             prompt_view.paint(
                 img.as_mut(),
@@ -416,12 +431,15 @@ impl CodeOverlay {
                 },
             );
         } else {
-            let right_edge = (view_size.x as i32 - 28).max(text_left + bar_h + 16);
+            let right_edge = (view_size.x as i32 - 28).max(text_left + bar_h * 2 + 32);
             let mx1 = right_edge;
             let mx0 = mx1 - bar_h;
+            let cx1 = mx0 - 16;
+            let cx0 = cx1 - bar_h;
             let px0 = text_left;
-            let px1 = (mx0 - 16).max(px0 + 1);
+            let px1 = (cx0 - 16).max(px0 + 1);
             self.prompt_rect = [px0, py0, px1, py1];
+            self.camera_rect = [cx0, py0, cx1, py1];
             self.mic_rect = [mx0, py0, mx1, py1];
 
             let bg = if prompt_focused {
@@ -471,6 +489,93 @@ impl CodeOverlay {
                     x: (px0 + 36) / scale,
                     y: pill_text_y,
                 },
+            );
+
+            // Circular Material camera button to the left of the mic button.
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                cx0,
+                py0 + 4,
+                cx1,
+                py1 + 4,
+                radius,
+                rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 90,
+                },
+            );
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                cx0,
+                py0,
+                cx1,
+                py1,
+                radius,
+                rgba8 {
+                    r: 46,
+                    g: 125,
+                    b: 92,
+                    a: 250,
+                },
+            );
+            let cam_cx = (cx0 + cx1) / 2;
+            let cam_cy = (py0 + py1) / 2 + 2;
+            let body_hw = (bar_h / 4).max(16);
+            let body_hh = (bar_h / 6).max(11);
+            let icon_white = rgba8 {
+                r: 245,
+                g: 248,
+                b: 252,
+                a: 255,
+            };
+            let cam_lens_bg = rgba8 {
+                r: 46,
+                g: 125,
+                b: 92,
+                a: 255,
+            };
+            // Camera top bump.
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                cam_cx - body_hw / 2,
+                cam_cy - body_hh - 6,
+                cam_cx + body_hw / 2,
+                cam_cy - body_hh + 4,
+                4,
+                icon_white,
+            );
+            // Camera body.
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                cam_cx - body_hw,
+                cam_cy - body_hh,
+                cam_cx + body_hw,
+                cam_cy + body_hh,
+                6,
+                icon_white,
+            );
+            // Lens ring cutout + inner glass dot.
+            let outer_r = (body_hh - 3).max(6);
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                cam_cx - outer_r,
+                cam_cy - outer_r,
+                cam_cx + outer_r,
+                cam_cy + outer_r,
+                outer_r,
+                cam_lens_bg,
+            );
+            let inner_r = (outer_r / 2).max(3);
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                cam_cx - inner_r,
+                cam_cy - inner_r,
+                cam_cx + inner_r,
+                cam_cy + inner_r,
+                inner_r,
+                icon_white,
             );
 
             // Circular Material mic button to the right of the prompt bar.
