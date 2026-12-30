@@ -551,9 +551,7 @@ impl CodeOverlay {
         let pill_text_y = (py0 + bar_h / 2 - cap_center_fix - (line_height_px - target_pixel_height as i32) / 2) / scale;
 
         if !has_key {
-            let display_text = "Connect OpenRouter";
-            let text_w = display_text.len() as i32 * approx_char_w;
-            let pill_w = (text_w + 88).min(view_size.x as i32 - text_left - 28);
+            let pill_w = (bar_h * 2 + 24).min(view_size.x as i32 - text_left - 28);
             let px0 = text_left + ((view_size.x as i32 - text_left - 28) - pill_w) / 2;
             let px1 = px0 + pill_w;
             self.prompt_rect = [px0, py0, px1, py1];
@@ -573,7 +571,7 @@ impl CodeOverlay {
                     a: 95,
                 },
             );
-            // Primary Material pill button.
+            // Primary Material pill button with child-friendly sparkles icon (no English text).
             fill_rounded_rect(
                 &mut img.as_mut(),
                 px0,
@@ -590,15 +588,11 @@ impl CodeOverlay {
             );
             self.mic_rect = [0, 0, 0, 0];
             self.camera_rect = [0, 0, 0, 0];
-            let mut prompt_view = text::text(display_text);
-            prompt_view.paint(
-                img.as_mut(),
-                view_size,
-                scale,
-                xy {
-                    x: (px0 + (pill_w - text_w) / 2) / scale,
-                    y: pill_text_y,
-                },
+            draw_sparkles_icon(
+                &mut img.as_mut(),
+                (px0 + px1) / 2,
+                (py0 + py1) / 2,
+                bar_h / 2,
             );
         } else {
             let right_edge = (view_size.x as i32 - 28).max(text_left + bar_h * 2 + 32);
@@ -628,7 +622,7 @@ impl CodeOverlay {
                 }
             };
             let display_text = if prompt.is_empty() && !prompt_focused {
-                "Tap to prompt OpenRouter to edit this ulam model...".to_string()
+                "...".to_string()
             } else if prompt_focused {
                 format!("{prompt}|")
             } else {
@@ -1111,6 +1105,82 @@ fn draw_mic_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
             let d_base = ((apx - base_x).powi(2) + (py - 8.4).powi(2)).sqrt() - 0.85;
 
             let d = d_capsule.min(d_arc).min(d_stem).min(d_base);
+            let cov = (0.5 - d * s).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend(&mut target.data[row + x as usize], cov);
+            }
+        }
+    }
+}
+
+/// Signed distance to an axis-aligned 4-point sparkle centered at `(0, 0)`
+/// with tip radius `outer_radius` and inner diagonal waist `inner_ratio * outer_radius`.
+fn four_point_star_sdf(px: f32, py: f32, outer_radius: f32, inner_ratio: f32) -> f32 {
+    let mut x = px.abs();
+    let mut y = py.abs();
+    if y > x {
+        std::mem::swap(&mut x, &mut y);
+    }
+    let ax = outer_radius;
+    let ay = 0.0f32;
+    let bx = outer_radius * inner_ratio;
+    let by = outer_radius * inner_ratio;
+
+    let ex = bx - ax;
+    let ey = by - ay;
+    let wx = x - ax;
+    let wy = y - ay;
+    let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+    let dx = wx - ex * t;
+    let dy = wy - ey * t;
+    let distance = (dx * dx + dy * dy).sqrt();
+    // Cross product sign: positive inside the star (negate distance), negative outside.
+    let cross = ex * wy - ey * wx;
+    if cross >= 0.0 {
+        -distance
+    } else {
+        distance
+    }
+}
+
+/// Renders a crisp anti-aliased cluster of three 4-point sparkles using a 24x24 unit grid.
+fn draw_sparkles_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
+    let fg = [255.0f32, 255.0, 255.0];
+    let s = (r as f32) * 0.068;
+    let w = target.size.x as i32;
+    let h = target.size.y as i32;
+    let pad = (r as f32 * 1.4) as i32;
+    let x0 = (cx - pad).clamp(0, w);
+    let x1 = (cx + pad).clamp(0, w);
+    let y0 = (cy - pad).clamp(0, h);
+    let y1 = (cy + pad).clamp(0, h);
+    let stride = target.stride as usize;
+
+    let blend = |dst: &mut rgba8, alpha: f32| {
+        if alpha <= 0.0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let dst_a = dst.a as f32 / 255.0;
+        let out_a = a + dst_a * inv;
+        if out_a > 0.0 {
+            dst.r = ((fg[0] * a + dst.r as f32 * dst_a * inv) / out_a) as u8;
+            dst.g = ((fg[1] * a + dst.g as f32 * dst_a * inv) / out_a) as u8;
+            dst.b = ((fg[2] * a + dst.b as f32 * dst_a * inv) / out_a) as u8;
+            dst.a = (out_a * 255.0) as u8;
+        }
+    };
+
+    for y in y0..y1 {
+        let py = (y - cy) as f32 / s;
+        let row = (y as usize) * stride;
+        for x in x0..x1 {
+            let px = (x - cx) as f32 / s;
+            let main_star = four_point_star_sdf(px + 2.2, py - 0.5, 8.2, 0.24);
+            let top_star = four_point_star_sdf(px - 6.8, py + 5.2, 4.3, 0.25);
+            let bottom_star = four_point_star_sdf(px - 7.8, py - 6.2, 3.0, 0.26);
+            let d = main_star.min(top_star).min(bottom_star);
             let cov = (0.5 - d * s).clamp(0.0, 1.0);
             if cov > 0.0 {
                 blend(&mut target.data[row + x as usize], cov);
