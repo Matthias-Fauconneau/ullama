@@ -85,6 +85,11 @@ PHONE_HOST=192.168.178.77 ADB_TARGET=192.168.178.77:36131 ./scripts/monitor.sh
 - **R8 8.2 + JDK:** Avoid anonymous inner classes in `UllamaActivity.java` (triggers an R8 `NullPointerException`); implement listener interfaces directly on `UllamaActivity`.
 - **FUTO Voice Input:** `RecognizeActivity` uses `launchMode="singleInstance"`, so `startActivityForResult()` is cancelled immediately unless `EXTRA_RESULTS_PENDINGINTENT` is supplied. On Android 11+ (`target_sdk_version = 34`), `queryIntentActivities` hides FUTO without `<queries>`, so the mic button invokes `start_speech_recognition` directly.
 - **Idle CPU:** `ui/src/android.rs` blocks in `poll_events(None, ...)` when idle and wakes via an `eventfd` -> `create_waker()` bridge thread (`0.0%` steady-state idle CPU).
+- **Waydroid window size:** Always force Waydroid to Pixel 7 Pro dimensions (`1440x3120`, `560` dpi) for realistic testing:
+  ```bash
+  adb -s 192.168.240.112:5555 shell wm size 1440x3120
+  adb -s 192.168.240.112:5555 shell wm density 560
+  ```
 - **Waydroid Gboard:** Gboard (`com.google.android.inputmethod.latin`) crashes in `libhoudini.so` on Waydroid; enable the native AOSP keyboard for testing:
   ```bash
   adb shell ime enable com.android.inputmethod.latin/.LatinIME

@@ -57,6 +57,9 @@ if ! echo "$status_output" | grep -q "Container:.*RUNNING"; then
 fi
 
 adb connect "$WAYDROID_ADB" >/dev/null
+# Match Pixel 7 Pro physical dimensions and density for realistic testing.
+adb -s "$WAYDROID_ADB" shell wm size 1440x3120 >/dev/null
+adb -s "$WAYDROID_ADB" shell wm density 560 >/dev/null
 
 if [ "$SKIP_INSTALL" -eq 0 ]; then
     if [ ! -f "$SOURCE_APK" ] || [ ! -f "$SOURCE_SO" ]; then
