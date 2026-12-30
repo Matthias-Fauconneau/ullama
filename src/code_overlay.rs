@@ -214,7 +214,7 @@ impl CodeOverlay {
 
         let handle_w = (view_size.x / 72).clamp(32, 56) as i32;
         self.handle_width = handle_w;
-        let top_inset = (view_size.y as i32 / 14).clamp(64, 96);
+        let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
         let bottom_inset = (view_size.y as i32 / 10).clamp(112, 180);
         let text_left = handle_w + 28;
 
@@ -292,29 +292,27 @@ impl CodeOverlay {
             },
         );
 
-        // Top-right "+ New" pill button below status bar.
+        // Top-right thumb-sized circular "+" icon button below status bar.
         let approx_char_w = (target_pixel_height as i32 * 3) / 5;
-        let new_label = "+ New";
-        let new_text_w = new_label.len() as i32 * approx_char_w;
-        let new_w = new_text_w + 56;
-        let new_h = (target_pixel_height as i32 * 2 + 4).clamp(60, 84);
-        let nx1 = view_size.x as i32 - 28;
-        let nx0 = (nx1 - new_w).max(text_left);
+        let new_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+        let new_radius = new_size / 2;
+        let nx1 = view_size.x as i32 - 36;
+        let nx0 = (nx1 - new_size).max(text_left);
         let ny0 = top_inset;
-        let ny1 = ny0 + new_h;
+        let ny1 = ny0 + new_size;
         self.new_rect = [nx0, ny0, nx1, ny1];
         fill_rounded_rect(
             &mut img.as_mut(),
             nx0,
-            ny0 + 4,
+            ny0 + 6,
             nx1,
-            ny1 + 4,
-            new_h / 2,
+            ny1 + 6,
+            new_radius,
             rgba8 {
                 r: 0,
                 g: 0,
                 b: 0,
-                a: 80,
+                a: 95,
             },
         );
         fill_rounded_rect(
@@ -323,25 +321,43 @@ impl CodeOverlay {
             ny0,
             nx1,
             ny1,
-            new_h / 2,
+            new_radius,
             rgba8 {
-                r: 42,
-                g: 54,
-                b: 72,
-                a: 240,
+                r: 46,
+                g: 62,
+                b: 84,
+                a: 245,
             },
+        );
+        let plus_center_x = (nx0 + nx1) / 2;
+        let plus_center_y = (ny0 + ny1) / 2;
+        let plus_half_len = new_size / 4;
+        let plus_half_thick = (new_size / 22).max(5);
+        let plus_color = rgba8 {
+            r: 235,
+            g: 242,
+            b: 250,
+            a: 255,
+        };
+        fill_rounded_rect(
+            &mut img.as_mut(),
+            plus_center_x - plus_half_len,
+            plus_center_y - plus_half_thick,
+            plus_center_x + plus_half_len,
+            plus_center_y + plus_half_thick,
+            plus_half_thick,
+            plus_color,
+        );
+        fill_rounded_rect(
+            &mut img.as_mut(),
+            plus_center_x - plus_half_thick,
+            plus_center_y - plus_half_len,
+            plus_center_x + plus_half_thick,
+            plus_center_y + plus_half_len,
+            plus_half_thick,
+            plus_color,
         );
         let cap_center_fix = scale.iceil(font[0].ascender() as i32) / 2;
-        let mut new_view = text::text(new_label);
-        new_view.paint(
-            img.as_mut(),
-            view_size,
-            scale,
-            xy {
-                x: (nx0 + (new_w - new_text_w) / 2) / scale,
-                y: (ny0 + new_h / 2 - cap_center_fix - (line_height_px - target_pixel_height as i32) / 2) / scale,
-            },
-        );
 
         // Bottom prompt bar / Material 3 pill button comfortably above Android's navigation bar.
         let bar_h = (target_pixel_height as i32 * 2 + 24).clamp(76, 108);
