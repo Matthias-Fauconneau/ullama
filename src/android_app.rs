@@ -247,9 +247,14 @@ impl UllamaWidget {
                 let dir = self.data_dir.clone();
                 let verifier = pkce.verifier;
                 std::thread::spawn(move || {
-                    match openrouter::wait_for_oauth_callback(listener)
-                        .and_then(|code| openrouter::exchange_code(&code, &verifier))
-                    {
+                    match openrouter::wait_for_oauth_callback(listener).and_then(|code| {
+                        openrouter::exchange_code_with_retry(
+                            &code,
+                            &verifier,
+                            60,
+                            std::time::Duration::from_secs(1),
+                        )
+                    }) {
                         Ok(key) => {
                             if let Err(err) = openrouter::save_api_key(&dir, &key) {
                                 let _ = tx.send(BackgroundEvent::Error(err));

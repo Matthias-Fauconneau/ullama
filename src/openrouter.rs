@@ -113,9 +113,11 @@ pub fn wait_for_oauth_callback(listener: std::net::TcpListener) -> Result<String
                 code.len(),
                 target_path.split('?').next().unwrap_or(target_path)
             );
-            let body = "<html><body style='font-family:sans-serif;background:#161b22;color:#e6edf3;padding:2rem;'>\
-                 <h2>OpenRouter connected!</h2><p>You can return to <b>ullama</b> now.</p>\
-                 <script>window.close();</script></body></html>";
+            let body = "<!doctype html><html><body style='margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#161b22;'>\
+                 <a href='intent://auth/openrouter#Intent;scheme=ullama;package=io.github.matthias_fauconneau.ullama;end' \
+                 style='display:flex;align-items:center;justify-content:center;width:120px;height:120px;border-radius:60px;background:#238636;color:#fff;font-size:64px;text-decoration:none;'>&#10003;</a>\
+                 <script>window.location.replace('intent://auth/openrouter#Intent;scheme=ullama;package=io.github.matthias_fauconneau.ullama;end');</script>\
+                 </body></html>";
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -239,6 +241,38 @@ pub fn exchange_code(code: &str, code_verifier: &str) -> Result<String, String> 
         code,
         code_verifier,
     )
+}
+
+/// Calls `exchange_code`, retrying on retryable transport errors (such as Android blocking
+/// background DNS with `EAI_NODATA` while the app is still behind the browser).
+pub fn exchange_code_with_retry(
+    code: &str,
+    code_verifier: &str,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> Result<String, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match exchange_code(code, code_verifier) {
+            Ok(key) => return Ok(key),
+            Err(err) if attempt < max_attempts && is_retryable_exchange_error(&err) => {
+                if attempt == 1 || attempt % 5 == 0 {
+                    log::info!(
+                        "OpenRouter key exchange blocked (attempt {attempt}/{max_attempts}); retrying after {retry_delay:?}"
+                    );
+                }
+                std::thread::sleep(retry_delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_retryable_exchange_error(error_message: &str) -> bool {
+    error_message.contains("transport Dns:")
+        || error_message.contains("transport ConnectionFailed:")
+        || error_message.contains("transport Io:")
 }
 
 fn exchange_code_with_endpoint(
@@ -582,5 +616,18 @@ mod tests {
             transport_err.contains("transport"),
             "unexpected error: {transport_err}"
         );
+    }
+
+    #[test]
+    fn retryable_exchange_error_matches_background_dns_and_network_errors() {
+        assert!(is_retryable_exchange_error(
+            "OpenRouter key exchange failed: transport Dns: No address associated with hostname"
+        ));
+        assert!(is_retryable_exchange_error(
+            "OpenRouter key exchange failed: transport ConnectionFailed: refused"
+        ));
+        assert!(!is_retryable_exchange_error(
+            "OpenRouter key exchange failed: HTTP 400: {\"error\":{\"message\":\"Invalid code\"}}"
+        ));
     }
 }
