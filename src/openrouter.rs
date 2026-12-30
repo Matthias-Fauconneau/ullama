@@ -393,8 +393,33 @@ const SYSTEM_PROMPT: &str = "You are an expert in the ulam procedural 3D modelin
 Return ONLY the complete updated ulam source code inside a single ```ulam ... ``` fenced code block. \
 Preserve `fn main(seed: int) -> Surface` and all valid helper functions.";
 
+pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub const RELAY_ENDPOINT: &str =
+    "https://ullama-relay.matthias-fauconneau.workers.dev/v1/chat/completions";
+
 pub fn edit_ulam_model(
     api_key: &str,
+    current_source: &str,
+    user_prompt: &str,
+) -> Result<(String, String), String> {
+    edit_ulam_model_at(
+        OPENROUTER_ENDPOINT,
+        Some(api_key),
+        current_source,
+        user_prompt,
+    )
+}
+
+pub fn edit_ulam_model_via_relay(
+    current_source: &str,
+    user_prompt: &str,
+) -> Result<(String, String), String> {
+    edit_ulam_model_at(RELAY_ENDPOINT, None, current_source, user_prompt)
+}
+
+fn edit_ulam_model_at(
+    endpoint: &str,
+    api_key: Option<&str>,
     current_source: &str,
     user_prompt: &str,
 ) -> Result<(String, String), String> {
@@ -415,15 +440,41 @@ pub fn edit_ulam_model(
             },
         ],
     };
-    send_chat_completion(
-        "https://openrouter.ai/api/v1/chat/completions",
-        api_key,
-        payload,
-    )
+    send_chat_completion(endpoint, api_key, payload)
 }
 
 pub fn edit_ulam_model_with_image(
     api_key: &str,
+    current_source: &str,
+    user_prompt: &str,
+    jpeg_bytes: &[u8],
+) -> Result<(String, String), String> {
+    edit_ulam_model_with_image_at(
+        OPENROUTER_ENDPOINT,
+        Some(api_key),
+        current_source,
+        user_prompt,
+        jpeg_bytes,
+    )
+}
+
+pub fn edit_ulam_model_with_image_via_relay(
+    current_source: &str,
+    user_prompt: &str,
+    jpeg_bytes: &[u8],
+) -> Result<(String, String), String> {
+    edit_ulam_model_with_image_at(
+        RELAY_ENDPOINT,
+        None,
+        current_source,
+        user_prompt,
+        jpeg_bytes,
+    )
+}
+
+fn edit_ulam_model_with_image_at(
+    endpoint: &str,
+    api_key: Option<&str>,
     current_source: &str,
     user_prompt: &str,
     jpeg_bytes: &[u8],
@@ -455,24 +506,22 @@ pub fn edit_ulam_model_with_image(
             },
         ],
     };
-    send_chat_completion(
-        "https://openrouter.ai/api/v1/chat/completions",
-        api_key,
-        payload,
-    )
+    send_chat_completion(endpoint, api_key, payload)
 }
 
 fn send_chat_completion(
     endpoint: &str,
-    api_key: &str,
+    api_key: Option<&str>,
     payload: ChatRequest<'_>,
 ) -> Result<(String, String), String> {
-    let response = match ureq::post(endpoint)
-        .set("Authorization", &format!("Bearer {api_key}"))
+    let mut request = ureq::post(endpoint)
         .set("Content-Type", "application/json")
         .set("HTTP-Referer", "https://github.com/Matthias-Fauconneau/ullama")
-        .set("X-Title", "ullama")
-        .send_json(payload)
+        .set("X-Title", "ullama");
+    if let Some(key) = api_key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = match request.send_json(payload)
     {
         Ok(response) => response,
         Err(ureq::Error::Status(status, response)) => {

@@ -513,7 +513,8 @@ impl UllamaWidget {
     }
 
     fn has_api_key(&self) -> bool {
-        self.gemini_api_key.is_some() || self.api_key.is_some()
+        // The Cloudflare Worker relay is always available as the zero-setup default.
+        true
     }
 
     fn submit_request(&mut self, prompt: String, image_jpeg: Option<Vec<u8>>) {
@@ -522,10 +523,6 @@ impl UllamaWidget {
         }
         let gemini_api_key = self.gemini_api_key.clone();
         let openrouter_api_key = self.api_key.clone();
-        if gemini_api_key.is_none() && openrouter_api_key.is_none() {
-            self.start_openrouter_oauth();
-            return;
-        }
         let Some(current_source) = self.overlay.as_ref().map(|o| o.source().to_string()) else {
             return;
         };
@@ -580,6 +577,16 @@ impl UllamaWidget {
                         jpeg_bytes,
                     ),
                     None => openrouter::edit_ulam_model(key, &current_source, &prompt),
+                };
+            }
+            if result.is_err() {
+                result = match image_jpeg.as_deref() {
+                    Some(jpeg_bytes) => openrouter::edit_ulam_model_with_image_via_relay(
+                        &current_source,
+                        &prompt,
+                        jpeg_bytes,
+                    ),
+                    None => openrouter::edit_ulam_model_via_relay(&current_source, &prompt),
                 };
             }
             match result {
