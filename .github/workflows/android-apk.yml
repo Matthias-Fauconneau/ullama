@@ -1,6 +1,7 @@
+---
 name: Build Android APK
 
-on:
+"on":
   push:
     branches: [master]
   workflow_dispatch:
@@ -66,11 +67,13 @@ jobs:
           CXX_aarch64_linux_android: aarch64-linux-android24-clang++
           AR_aarch64_linux_android: llvm-ar
           RANLIB_aarch64_linux_android: llvm-ranlib
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: aarch64-linux-android24-clang
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: >-
+            aarch64-linux-android24-clang
         run: |
           set -euo pipefail
 
-          export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$NDK_BIN:$PATH"
 
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
@@ -104,13 +107,11 @@ jobs:
           # 5. Generate AndroidManifest.xml
           python3 scripts/gen-manifest.py "$APK_DIR/AndroidManifest.xml"
 
-          # 6. Compile manifest to binary XML and link APK with aapt2
-          "$BUILD_TOOLS/aapt2" compile -o "$APK_DIR" "$APK_DIR/AndroidManifest.xml"
+          # 6. Link APK with aapt2 (accepts the plain XML manifest directly;
+          #    flattens it to binary XML internally)
           "$BUILD_TOOLS/aapt2" link -o "$APK_DIR/unsigned.apk" \
-            --manifest "$APK_DIR/AndroidManifest.flat" \
-            -I "$ANDROID_JAR" \
-            --no-auto-version \
-            --no-version-vectors
+            --manifest "$APK_DIR/AndroidManifest.xml" \
+            -I "$ANDROID_JAR"
 
           # 7. Add classes.dex and native lib to the APK
           python3 scripts/package-apk.py \
