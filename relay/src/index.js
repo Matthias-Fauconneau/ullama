@@ -57,7 +57,7 @@ function openAiMessagesToGemini(messages) {
 }
 
 async function callGeminiFallback(env, messages, temperature) {
-  const model = env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const { systemInstruction, contents } = openAiMessagesToGemini(messages);
   const body = {
     contents,
