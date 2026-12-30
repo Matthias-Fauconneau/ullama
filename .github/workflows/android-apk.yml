@@ -5,6 +5,10 @@ on:
     branches: [master]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -197,4 +201,4 @@ PY
         with:
           name: ullama-apk
           path: target/debug/apk/ullama.apk
-          retention-days: 30
+          retention-days: 3
