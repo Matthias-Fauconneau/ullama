@@ -3210,6 +3210,23 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ui"
 version = "0.0.0"
+source = "git+https://github.com/Matthias-Fauconneau/ui?branch=stable-fix#96e7816585781be3cf0bdd1cddd0089f461991bf"
+dependencies = [
+ "android-activity",
+ "bytemuck",
+ "drm-fourcc",
+ "image 0.0.0",
+ "itertools",
+ "num",
+ "rustix",
+ "vector",
+ "vulkano",
+]
+
+[[package]]
+name = "ui"
+version = "0.0.0"
+source = "git+https://github.com/Matthias-Fauconneau/ui#9659f9deff4d6d989314ce4a420b943da932fac9"
 dependencies = [
  "android-activity",
  "bytemuck",
@@ -3234,6 +3251,7 @@ dependencies = [
 [[package]]
 name = "ulam"
 version = "0.1.0"
+source = "git+https://github.com/Matthias-Fauconneau/ulam#2baedad3368c16ba44c2ace417221e32abdb501a"
 dependencies = [
  "ariadne",
  "chumsky",
@@ -3265,7 +3283,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "ui",
+ "ui 0.0.0 (git+https://github.com/Matthias-Fauconneau/ui)",
  "ulam",
  "ureq",
  "viewer",
@@ -3403,6 +3421,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "viewer"
 version = "0.1.0"
+source = "git+https://github.com/Matthias-Fauconneau/viewer#53d0631aded24b2855793a3098ac8999ff446edb"
 dependencies = [
  "base64 0.23.1",
  "basis-universal",
@@ -3418,7 +3437,7 @@ dependencies = [
  "openusd-schemas",
  "percent-encoding",
  "serde_json",
- "ui",
+ "ui 0.0.0 (git+https://github.com/Matthias-Fauconneau/ui?branch=stable-fix)",
  "viewer-shaders",
  "vulkano",
  "vulkano-spirv",
@@ -3428,6 +3447,7 @@ dependencies = [
 [[package]]
 name = "viewer-shaders"
 version = "0.1.0"
+source = "git+https://github.com/Matthias-Fauconneau/viewer#53d0631aded24b2855793a3098ac8999ff446edb"
 dependencies = [
  "naga",
  "vulkano-spirv-fingerprint",
@@ -3477,9 +3497,11 @@ dependencies = [
 [[package]]
 name = "vulkano-spirv"
 version = "0.0.0"
-source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#34a0a5476aecc84df7fa64c51f814ab5faa178ff"
+source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#065de855d2b93da85ac0aeb0f467baaf83e63202"
 dependencies = [
  "bytemuck",
+ "proc-macro2",
+ "quote",
  "syn 3.0.12",
  "vulkano",
 ]
@@ -3487,7 +3509,7 @@ dependencies = [
 [[package]]
 name = "vulkano-spirv-fingerprint"
 version = "0.0.0"
-source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#34a0a5476aecc84df7fa64c51f814ab5faa178ff"
+source = "git+https://github.com/Matthias-Fauconneau/vulkano-spirv#065de855d2b93da85ac0aeb0f467baaf83e63202"
 dependencies = [
  "vulkano",
 ]
@@ -3594,6 +3616,7 @@ dependencies = [
 [[package]]
 name = "wgsl"
 version = "0.0.0"
+source = "git+https://github.com/Matthias-Fauconneau/ui#9659f9deff4d6d989314ce4a420b943da932fac9"
 dependencies = [
  "bytemuck",
  "naga",

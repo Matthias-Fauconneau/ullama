@@ -30,8 +30,8 @@ jobs:
           platforms: android-34
           ndk: 27.2.12479018
 
-      - name: Install Rust stable + Android target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust nightly + Android target
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: aarch64-linux-android
 
