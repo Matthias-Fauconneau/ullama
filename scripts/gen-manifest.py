@@ -30,6 +30,8 @@ manifest = f'''<?xml version="1.0" encoding="utf-8"?>
     <application
         android:debuggable="{debuggable}"
         android:hasCode="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="Ullama"
         android:extractNativeLibs="true">
 

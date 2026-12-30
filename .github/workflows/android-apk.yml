@@ -169,11 +169,13 @@ jobs:
           # 5. Generate AndroidManifest.xml
           python3 scripts/gen-manifest.py "$APK_DIR/AndroidManifest.xml"
 
-          # 6. Link APK with aapt2 (accepts the plain XML manifest directly;
-          #    flattens it to binary XML internally)
+          # 6. Compile resources and link APK with aapt2 (accepts the plain XML
+          #    manifest directly; flattens it to binary XML internally)
+          "$BUILD_TOOLS/aapt2" compile --dir res -o "$APK_DIR/res.zip"
           "$BUILD_TOOLS/aapt2" link -o "$APK_DIR/unsigned.apk" \
             --manifest "$APK_DIR/AndroidManifest.xml" \
-            -I "$ANDROID_JAR"
+            -I "$ANDROID_JAR" \
+            "$APK_DIR/res.zip"
 
           # 7. Add classes.dex and native lib to the APK
           python3 scripts/package-apk.py \

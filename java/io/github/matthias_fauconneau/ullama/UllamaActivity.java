@@ -24,6 +24,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 
 public class UllamaActivity extends NativeActivity
@@ -35,8 +36,8 @@ public class UllamaActivity extends NativeActivity
 
     private EditText hiddenInput;
     private boolean updatingText = false;
-    private int pendingAction = 0; // 0 = hide kb, 1 = show kb, 2 = start speech, 3 = capture photo
-    private String pendingText = "";
+    private final ArrayDeque<Integer> pendingActions = new ArrayDeque<Integer>();
+    private final ArrayDeque<String> pendingTexts = new ArrayDeque<String>();
 
     static {
         System.loadLibrary("ullama");
@@ -117,9 +118,26 @@ public class UllamaActivity extends NativeActivity
         return false;
     }
 
+    private void enqueueAction(int action, String text) {
+        synchronized (pendingActions) {
+            pendingActions.addLast(action);
+            pendingTexts.addLast(text != null ? text : "");
+        }
+        runOnUiThread(this);
+    }
+
     @Override
     public void run() {
-        if (pendingAction == 3) {
+        int action;
+        String text;
+        synchronized (pendingActions) {
+            if (pendingActions.isEmpty()) {
+                return;
+            }
+            action = pendingActions.removeFirst();
+            text = pendingTexts.removeFirst();
+        }
+        if (action == 3) {
             try {
                 Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
                 startActivityForResult(intent, CAMERA_REQUEST_CODE);
@@ -129,7 +147,7 @@ public class UllamaActivity extends NativeActivity
             }
             return;
         }
-        if (pendingAction == 2) {
+        if (action == 2) {
             try {
                 Intent callbackIntent = new Intent(this, UllamaActivity.class);
                 callbackIntent.setAction(ACTION_SPEECH_RESULT);
@@ -145,7 +163,7 @@ public class UllamaActivity extends NativeActivity
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                 );
-                intent.putExtra(RecognizerIntent.EXTRA_PROMPT, pendingText);
+                intent.putExtra(RecognizerIntent.EXTRA_PROMPT, text);
                 intent.putExtra(RecognizerIntent.EXTRA_RESULTS_PENDINGINTENT, pending);
                 intent.putExtra(
                     RecognizerIntent.EXTRA_RESULTS_PENDINGINTENT_BUNDLE,
@@ -161,10 +179,10 @@ public class UllamaActivity extends NativeActivity
 
         InputMethodManager imm =
             (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (pendingAction == 1) {
+        if (action == 1) {
             updatingText = true;
-            hiddenInput.setText(pendingText);
-            hiddenInput.setSelection(pendingText.length());
+            hiddenInput.setText(text);
+            hiddenInput.setSelection(text.length());
             updatingText = false;
             hiddenInput.requestFocus();
             if (imm != null) {
@@ -179,25 +197,19 @@ public class UllamaActivity extends NativeActivity
     }
 
     public void showPromptKeyboard(String initialText) {
-        pendingAction = 1;
-        pendingText = initialText;
-        runOnUiThread(this);
+        enqueueAction(1, initialText);
     }
 
     public void hidePromptKeyboard() {
-        pendingAction = 0;
-        runOnUiThread(this);
+        enqueueAction(0, "");
     }
 
     public void launchSpeechRecognition(String prompt) {
-        pendingAction = 2;
-        pendingText = prompt;
-        runOnUiThread(this);
+        enqueueAction(2, prompt);
     }
 
     public void launchCameraCapture() {
-        pendingAction = 3;
-        runOnUiThread(this);
+        enqueueAction(3, "");
     }
 
     @Override

@@ -890,14 +890,16 @@ impl Widget for UllamaWidget {
             {
                 if !self.has_api_key() {
                     self.start_openrouter_oauth();
-                } else {
+                } else if !self.prompt_focused {
                     self.prompt_focused = true;
                     android_intent::show_prompt_keyboard(&self.android_app, &self.prompt);
                 }
                 return Ok(true);
             }
 
-            if let Some(overlay) = self.overlay.as_ref() {
+            if !self.prompt_focused
+                && let Some(overlay) = self.overlay.as_ref()
+            {
                 let near_right_edge = !is_open && position.x >= size.x as i32 - 80;
                 let on_handle =
                     overlay.is_handle_hit(size, self.open_progress, position.x, position.y);
