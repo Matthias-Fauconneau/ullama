@@ -1,0 +1,8 @@
+name = "ullama-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+OPENROUTER_MODEL = "openrouter/free"
+MAX_PROMPT_CHARS = "2000"
+MAX_SOURCE_CHARS = "60000"
