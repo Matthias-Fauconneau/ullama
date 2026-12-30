@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """Generate AndroidManifest.xml for ullama based on Cargo.toml metadata."""
+import os
 import sys
 
 output_path = sys.argv[1]
+version_code = os.environ.get("ULLAMA_VERSION_CODE", "1").strip()
+version_name = os.environ.get("ULLAMA_VERSION_NAME", "0.1.0").strip()
+debuggable = os.environ.get("ULLAMA_DEBUGGABLE", "true").strip().lower()
 
-manifest = '''<?xml version="1.0" encoding="utf-8"?>
+if not version_code.isdigit() or int(version_code) < 1:
+    sys.exit(f"Invalid ULLAMA_VERSION_CODE: {version_code!r} (must be a positive integer)")
+if debuggable not in ("true", "false"):
+    sys.exit(f"Invalid ULLAMA_DEBUGGABLE: {debuggable!r} (must be 'true' or 'false')")
+
+manifest = f'''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.matthias_fauconneau.ullama"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="{version_code}"
+    android:versionName="{version_name}">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
 
@@ -19,7 +28,7 @@ manifest = '''<?xml version="1.0" encoding="utf-8"?>
         android:version="0x00401000" />
 
     <application
-        android:debuggable="true"
+        android:debuggable="{debuggable}"
         android:hasCode="true"
         android:label="Ullama"
         android:extractNativeLibs="true">

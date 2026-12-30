@@ -4,7 +4,11 @@ name: Build Android APK
 "on":
   push:
     branches: [master]
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -45,18 +49,65 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Generate debug signing keystore
+      - name: Determine release version
+        id: version
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
+          set -euo pipefail
+          cargo_version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)
+          echo "version_code=$RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version_name="${GITHUB_REF_NAME#v}"
+            echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+            echo "debuggable=false" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "release_name=Ullama $GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            if [[ "$version_name" == *-* ]]; then
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "version_name=${cargo_version}-alpha.${RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "debuggable=true" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=alpha" >> "$GITHUB_OUTPUT"
+            echo "release_name=Alpha (build #${RUN_NUMBER})" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure APK signing keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
           mkdir -p "$HOME/.android"
-          keytool -genkey \
-            -v \
-            -keystore "$HOME/.android/debug.keystore" \
-            -storepass android \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/release.keystore"
+            echo "path=$HOME/.android/release.keystore" >> "$GITHUB_OUTPUT"
+            echo "using_release_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Release keystore secrets not set; falling back to ephemeral debug keystore (in-place updates will not work across runs)."
+            keytool -genkey \
+              -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "path=$HOME/.android/debug.keystore" >> "$GITHUB_OUTPUT"
+            echo "using_release_key=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build signed APK
         env:
@@ -70,6 +121,14 @@ jobs:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: >-
             aarch64-linux-android24-clang
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+          ULLAMA_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          ULLAMA_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          ULLAMA_DEBUGGABLE: ${{ steps.version.outputs.debuggable }}
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          USING_RELEASE_KEY: ${{ steps.keystore.outputs.using_release_key }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -82,7 +141,7 @@ jobs:
           DEX_DIR="target/java-dex"
           APK="target/debug/apk/ullama.apk"
           ALIGNED_APK="target/debug/apk/ullama-aligned.apk"
-          KEYSTORE="$HOME/.android/debug.keystore"
+          KEYSTORE="$KEYSTORE_PATH"
 
           mkdir -p "$CLASSES_DIR" "$DEX_DIR" target/debug/apk
           rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/*
@@ -129,14 +188,23 @@ jobs:
           "$BUILD_TOOLS/zipalign" -f -p 4 "$APK" "$ALIGNED_APK"
           mv "$ALIGNED_APK" "$APK"
 
-          # 9. Sign with the debug keystore
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks "$KEYSTORE" \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            "$APK"
+          # 9. Sign APK (release keystore from secrets, or fallback debug keystore)
+          if [[ "$USING_RELEASE_KEY" == "true" ]]; then
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              "$APK"
+          else
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              "$APK"
+          fi
 
-          echo "APK ready: $APK"
+          echo "APK ready: $APK (versionName=$ULLAMA_VERSION_NAME, versionCode=$ULLAMA_VERSION_CODE)"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -144,3 +212,24 @@ jobs:
           name: ullama-apk
           path: target/debug/apk/ullama.apk
           retention-days: 3
+
+      - name: Move rolling alpha tag
+        if: steps.version.outputs.is_tag == 'false' && github.event_name != 'pull_request'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f alpha "$GITHUB_SHA"
+          git push -f origin alpha
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.release_tag }}
+          name: ${{ steps.version.outputs.release_name }}
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          make_latest: ${{ steps.version.outputs.is_tag == 'true' && steps.version.outputs.prerelease == 'false' }}
+          generate_release_notes: ${{ steps.version.outputs.is_tag == 'true' }}
+          body: |
+            Automated build for commit `${{ github.sha }}` (`versionName`: `${{ steps.version.outputs.version_name }}`, `versionCode`: `${{ steps.version.outputs.version_code }}`).
+          files: target/debug/apk/ullama.apk
