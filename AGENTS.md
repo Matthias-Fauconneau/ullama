@@ -21,6 +21,7 @@ Android viewer and live Cranelift JIT playground for `ulam` procedural 3D models
 ```bash
 export ANDROID_HOME=/opt/android-sdk
 export ANDROID_NDK_ROOT=/opt/android-sdk/ndk/27.2.12479018
+export RUSTUP_TOOLCHAIN=gentoo
 ```
 
 - Reuse `target/debug` and `target/aarch64-linux-android/debug` whenever possible.
