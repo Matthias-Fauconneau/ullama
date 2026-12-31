@@ -9,6 +9,7 @@ set -euo pipefail
 #
 # Options:
 #   --lmstudio-upstream URL        Required. LM Studio base URL over NetBird (e.g. http://100.64.0.10:1234)
+#   --lmstudio-api-key KEY         Optional. Server-side Bearer token for LM Studio (never exposed to clients)
 #   --lmstudio-model NAME          Optional. Server-side LM Studio model identifier (never exposed to clients)
 #   --domain DOMAIN                Optional. Public domain for Caddy HTTPS (defaults to <public-ip>.sslip.io)
 #   --netbird-setup-key KEY        Optional. NetBird setup key for non-interactive enrollment
@@ -16,7 +17,7 @@ set -euo pipefail
 #   --help                         Show this help message
 #
 # Equivalent environment variables:
-#   LMSTUDIO_UPSTREAM, LMSTUDIO_MODEL, PUBLIC_DOMAIN, NETBIRD_SETUP_KEY, NETBIRD_MANAGEMENT_URL
+#   LMSTUDIO_UPSTREAM, LMSTUDIO_API_KEY, LMSTUDIO_MODEL, PUBLIC_DOMAIN, NETBIRD_SETUP_KEY, NETBIRD_MANAGEMENT_URL
 
 script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 caddy_template_file="${script_directory}/Caddyfile.template"
@@ -26,22 +27,29 @@ service_template_file="${script_directory}/ullama-relay.service.template"
 caddyfile_path="/etc/caddy/Caddyfile"
 relay_install_directory="/opt/ullama-relay"
 relay_install_path="${relay_install_directory}/relay.py"
+relay_env_directory="/etc/ullama-relay"
+relay_env_path="${relay_env_directory}/env"
 service_unit_path="/etc/systemd/system/ullama-relay.service"
 
 lmstudio_upstream="${LMSTUDIO_UPSTREAM:-}"
+lmstudio_api_key="${LMSTUDIO_API_KEY:-}"
 lmstudio_model="${LMSTUDIO_MODEL:-}"
 public_domain="${PUBLIC_DOMAIN:-}"
 netbird_setup_key="${NETBIRD_SETUP_KEY:-}"
 netbird_management_url="${NETBIRD_MANAGEMENT_URL:-}"
 
 print_usage() {
-    sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --lmstudio-upstream)
             lmstudio_upstream="${2:-}"
+            shift 2
+            ;;
+        --lmstudio-api-key)
+            lmstudio_api_key="${2:-}"
             shift 2
             ;;
         --lmstudio-model)
@@ -182,10 +190,17 @@ echo "==> Installing relay service..."
 install -d -m 0755 "${relay_install_directory}"
 install -m 0755 "${relay_source_file}" "${relay_install_path}"
 
-sed \
-    -e "s|__LMSTUDIO_UPSTREAM__|${lmstudio_upstream}|g" \
-    -e "s|__LMSTUDIO_MODEL__|${lmstudio_model}|g" \
-    "${service_template_file}" >"${service_unit_path}"
+install -d -m 0700 "${relay_env_directory}"
+umask 077
+cat >"${relay_env_path}" <<EOF
+LMSTUDIO_UPSTREAM=${lmstudio_upstream}
+LMSTUDIO_MODEL=${lmstudio_model}
+LMSTUDIO_API_KEY=${lmstudio_api_key}
+EOF
+chmod 0600 "${relay_env_path}"
+umask 022
+
+cp "${service_template_file}" "${service_unit_path}"
 
 systemctl daemon-reload
 systemctl enable ullama-relay

@@ -56,6 +56,7 @@ sudo ./oracle/setup.sh \
 | Flag | Environment Variable | Description |
 | --- | --- | --- |
 | `--lmstudio-upstream` | `LMSTUDIO_UPSTREAM` | **Required.** Base URL of LM Studio over NetBird (e.g. `http://100.64.0.10:1234`). |
+| `--lmstudio-api-key` | `LMSTUDIO_API_KEY` | Optional. Server-side `Authorization: Bearer <key>` token for LM Studio. Stored in `/etc/ullama-relay/env` (`0600`) and never exposed to clients. |
 | `--lmstudio-model` | `LMSTUDIO_MODEL` | Optional. Server-side LM Studio model identifier. Never exposed to clients. |
 | `--domain` | `PUBLIC_DOMAIN` | Optional. Custom domain pointed at the VM's public IP. Defaults to `<public-ip>.sslip.io`. |
 | `--netbird-setup-key` | `NETBIRD_SETUP_KEY` | Optional. Enrolls the VM in NetBird automatically. If omitted, run `sudo netbird up` afterward. |

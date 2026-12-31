@@ -31,6 +31,7 @@ LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "8080"))
 LMSTUDIO_UPSTREAM = os.environ.get("LMSTUDIO_UPSTREAM", "").rstrip("/")
 LMSTUDIO_MODEL = os.environ.get("LMSTUDIO_MODEL", "").strip()
+LMSTUDIO_API_KEY = os.environ.get("LMSTUDIO_API_KEY", "").strip()
 
 RATE_LIMIT_PER_MINUTE = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "10"))
 RATE_LIMIT_PER_HOUR = int(os.environ.get("RATE_LIMIT_PER_HOUR", "100"))
@@ -165,10 +166,13 @@ def call_lmstudio(sanitized_messages: list[dict[str, str]]) -> str:
         upstream_payload["model"] = LMSTUDIO_MODEL
 
     encoded_body = json.dumps(upstream_payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if LMSTUDIO_API_KEY:
+        headers["Authorization"] = f"Bearer {LMSTUDIO_API_KEY}"
     request = urllib.request.Request(
         url=f"{LMSTUDIO_UPSTREAM}/v1/chat/completions",
         data=encoded_body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT_SECONDS) as response:
