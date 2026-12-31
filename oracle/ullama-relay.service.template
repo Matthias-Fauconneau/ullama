@@ -1,0 +1,29 @@
+[Unit]
+Description=Ullama minimal LM Studio relay
+After=network-online.target netbird.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/python3 /opt/ullama-relay/relay.py
+Environment=LISTEN_HOST=127.0.0.1
+Environment=LISTEN_PORT=8080
+Environment=LMSTUDIO_UPSTREAM=__LMSTUDIO_UPSTREAM__
+Environment=LMSTUDIO_MODEL=__LMSTUDIO_MODEL__
+Environment=RATE_LIMIT_PER_MINUTE=10
+Environment=RATE_LIMIT_PER_HOUR=100
+Environment=GLOBAL_RATE_LIMIT_PER_MINUTE=30
+Environment=MAX_CONCURRENT_REQUESTS=2
+Restart=on-failure
+RestartSec=3
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

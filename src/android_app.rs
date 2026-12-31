@@ -218,14 +218,21 @@ fn compile_ulam_to_glb(
         .map_err(|err| format!("load_program failed: {err:?}"))?;
     ulam::builtins::register_std_builtins(&mut env);
 
-    let seed_arg = ulam::eval::call::EvaluatedArg {
-        name: None,
-        value: ulam::ast::span::nospan(ulam::eval::Value::Integer(47)),
-        span: program.span,
+    let main_args = match env.get("main") {
+        Some(ulam::ast::span::Spanned {
+            inner: ulam::eval::Value::Function { parameters, .. },
+            ..
+        }) if parameters.iter().any(|p| p.name.inner == "seed") => {
+            vec![ulam::eval::call::EvaluatedArg {
+                name: Some(ulam::ast::span::nospan("seed")),
+                value: ulam::ast::span::nospan(ulam::eval::Value::Integer(47)),
+                span: program.span,
+            }]
+        }
+        _ => Vec::new(),
     };
     let result = env
-        .invoke_entry("main", program.span, &[seed_arg])
-        .or_else(|_| env.invoke_entry("main", program.span, &[]))
+        .invoke_entry("main", program.span, &main_args)
         .map_err(|err| format!("eval failed: {err:?}"))?;
     let ulam::eval::Value::Surface(surface) = result else {
         return Err(format!("expected Surface, got {}", result.type_name()));
@@ -865,6 +872,26 @@ impl Widget for UllamaWidget {
                 && overlay.is_status_hit(size, self.open_progress, position.x, position.y)
             {
                 self.start_gemini_setup();
+                return Ok(true);
+            }
+
+            if is_open
+                && *state != 0
+                && !self.llm_busy
+                && self.status.starts_with("ERR: ")
+                && !self.status.contains("429")
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_status_hit(size, self.open_progress, position.x, position.y)
+            {
+                let error_detail = self
+                    .status
+                    .strip_prefix("ERR: ")
+                    .unwrap_or(&self.status)
+                    .to_string();
+                let follow_up = format!(
+                    "The previous code failed to compile/evaluate with this error:\n{error_detail}\nPlease fix it."
+                );
+                self.submit_request(follow_up, None);
                 return Ok(true);
             }
 

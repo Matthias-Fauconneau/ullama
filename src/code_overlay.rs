@@ -880,6 +880,58 @@ fn draw_status_pill(
         return [x0, y0, x1, y1];
     }
 
+    if status.starts_with("ERR: ") {
+        let pill_w = (status_h * 3 + 24).min(max_x1 - x0);
+        if pill_w <= status_h {
+            return [0, 0, 0, 0];
+        }
+        let x1 = x0 + pill_w;
+        let cy = (y0 + y1) / 2;
+        let icon_r = (status_h as f32 * 0.36) as i32;
+        // Subtle shadow + coral-red pill signaling "error -> tap to continue chat & fix".
+        fill_rounded_rect(
+            target,
+            x0,
+            y0 + 4,
+            x1,
+            y1 + 4,
+            status_h / 2,
+            rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 90,
+            },
+        );
+        fill_rounded_rect(
+            target,
+            x0,
+            y0,
+            x1,
+            y1,
+            status_h / 2,
+            rgba8 {
+                r: 214,
+                g: 76,
+                b: 68,
+                a: 245,
+            },
+        );
+        let white = rgba8 {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        let cx_left = x0 + pill_w / 4;
+        let cx_mid = x0 + pill_w / 2;
+        let cx_right = x0 + (pill_w * 3) / 4;
+        draw_warning_icon(target, cx_left, cy, icon_r, white);
+        draw_arrow_right_icon(target, cx_mid, cy, (icon_r * 4) / 5, white);
+        draw_sparkles_icon(target, cx_right, cy, (icon_r * 4) / 5);
+        return [x0, y0, x1, y1];
+    }
+
     let x1 = (x0 + status.len() as i32 * approx_char_w + 32).min(max_x1);
     if x1 <= x0 + 40 {
         return [0, 0, 0, 0];
@@ -934,6 +986,46 @@ fn draw_hourglass_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i3
             fill_rect(target, cx + hw - thick, y_bot, cx + hw, y_bot + 1, color);
         }
     }
+}
+
+fn draw_warning_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let thick = (r / 4).max(2);
+    let top_y = cy - r;
+    let bot_y = cy + r;
+    let height = (bot_y - top_y).max(1);
+    for row in 0..height {
+        let t = row as f32 / height as f32;
+        let hw = ((r as f32 * t).round() as i32).max(1);
+        let y = top_y + row;
+        if row >= height - thick {
+            fill_rect(target, cx - hw, y, cx + hw, y + 1, color);
+        } else {
+            fill_rect(target, cx - hw, y, cx - hw + thick, y + 1, color);
+            fill_rect(target, cx + hw - thick, y, cx + hw, y + 1, color);
+        }
+    }
+    let stem_h = (r * 3) / 5;
+    let stem_top = cy - r / 3;
+    fill_rounded_rect(
+        target,
+        cx - thick / 2,
+        stem_top,
+        cx + (thick + 1) / 2,
+        stem_top + stem_h,
+        thick / 2,
+        color,
+    );
+    let dot_r = (thick / 2).max(1);
+    let dot_cy = bot_y - thick - dot_r - 1;
+    fill_rounded_rect(
+        target,
+        cx - dot_r,
+        dot_cy - dot_r,
+        cx + dot_r,
+        dot_cy + dot_r,
+        dot_r,
+        color,
+    );
 }
 
 fn draw_arrow_right_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {

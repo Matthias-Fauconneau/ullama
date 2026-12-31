@@ -1,0 +1,63 @@
+# Caddyfile template for the Ullama Oracle Cloud relay.
+# Exposes only the simplified API and hides server/upstream details.
+# Rendered to /etc/caddy/Caddyfile by oracle/setup.sh.
+
+__PUBLIC_DOMAIN__ {
+	encode gzip
+
+	# Remove identifying response headers.
+	header {
+		-Server
+		-Via
+		X-Content-Type-Options "nosniff"
+	}
+
+	# Allow only the minimal relay endpoints.
+	@allowed {
+		method OPTIONS
+		path /health /v1/chat/completions
+	}
+	handle @allowed {
+		header Access-Control-Allow-Origin "*"
+		header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+		header Access-Control-Allow-Headers "Content-Type"
+		respond "" 204
+	}
+
+	@health {
+		method GET
+		path /health
+	}
+	handle @health {
+		reverse_proxy 127.0.0.1:8080 {
+			header_down -Server
+			header_down -Via
+		}
+	}
+
+	@chat_completions {
+		method POST
+		path /v1/chat/completions
+	}
+	handle @chat_completions {
+		request_body {
+			max_size 128KB
+		}
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Real-IP {remote_host}
+			header_down -Server
+			header_down -Via
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 125s
+			}
+		}
+	}
+
+	# Reject everything else with a generic 404.
+	handle {
+		header Access-Control-Allow-Origin "*"
+		header Content-Type "application/json"
+		respond `{"error":"Not found"}` 404
+	}
+}
