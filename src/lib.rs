@@ -1,4 +1,8 @@
+pub mod bundled_examples {
+    include!(concat!(env!("OUT_DIR"), "/bundled_examples.rs"));
+}
 pub mod gemini;
+pub mod harness;
 pub mod openrouter;
 
 #[cfg(target_os = "android")]

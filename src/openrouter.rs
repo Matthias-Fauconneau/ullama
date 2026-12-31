@@ -393,9 +393,107 @@ const SYSTEM_PROMPT: &str = "You are an expert in the ulam procedural 3D modelin
 Return ONLY the complete updated ulam source code inside a single ```ulam ... ``` fenced code block. \
 Preserve `fn main(seed: int) -> Surface` and all valid helper functions.";
 
+pub const ORACLE_RELAY_ENDPOINT: &str = "https://140.86.213.90.sslip.io/v1/chat/completions";
 pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const RELAY_ENDPOINT: &str =
     "https://ullama-relay.matthias-fauconneau.workers.dev/v1/chat/completions";
+
+pub fn send_messages_via_oracle_relay(
+    messages: &[crate::harness::HarnessMessage],
+) -> Result<(String, String), String> {
+    let serialized_messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|message| message.to_openai_json())
+        .collect();
+    let payload = serde_json::json!({
+        "messages": serialized_messages,
+    });
+    send_raw_chat_completion(ORACLE_RELAY_ENDPOINT, None, &payload, "oracle-relay")
+}
+
+pub fn send_messages_via_cloudflare_relay(
+    messages: &[crate::harness::HarnessMessage],
+) -> Result<(String, String), String> {
+    let serialized_messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|message| message.to_openai_json())
+        .collect();
+    let payload = serde_json::json!({
+        "model": PRIMARY_MODEL,
+        "models": FALLBACK_MODELS,
+        "messages": serialized_messages,
+    });
+    send_raw_chat_completion(RELAY_ENDPOINT, None, &payload, "cloudflare-relay")
+}
+
+pub fn send_messages(
+    api_key: &str,
+    messages: &[crate::harness::HarnessMessage],
+) -> Result<(String, String), String> {
+    let serialized_messages: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|message| message.to_openai_json())
+        .collect();
+    let payload = serde_json::json!({
+        "model": PRIMARY_MODEL,
+        "models": FALLBACK_MODELS,
+        "messages": serialized_messages,
+    });
+    send_raw_chat_completion(OPENROUTER_ENDPOINT, Some(api_key), &payload, PRIMARY_MODEL)
+}
+
+fn send_raw_chat_completion(
+    endpoint: &str,
+    api_key: Option<&str>,
+    payload: &serde_json::Value,
+    default_model_label: &str,
+) -> Result<(String, String), String> {
+    let mut request = ureq::post(endpoint)
+        .set("Content-Type", "application/json")
+        .set("HTTP-Referer", "https://github.com/Matthias-Fauconneau/ullama")
+        .set("X-Title", "ullama");
+    if let Some(key) = api_key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = match request.send_json(payload) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => {
+            let raw_body = response.into_string().unwrap_or_default();
+            let summary = truncate_for_display(&raw_body, MAX_ERROR_BODY_CHARS);
+            let message = if summary.is_empty() {
+                format!("{default_model_label} request failed: HTTP {status}")
+            } else {
+                format!("{default_model_label} request failed: HTTP {status}: {summary}")
+            };
+            log::error!("{message}");
+            return Err(message);
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            let message = format!(
+                "{default_model_label} request failed: transport {:?}: {transport}",
+                transport.kind()
+            );
+            log::error!("{message}");
+            return Err(message);
+        }
+    };
+    let response: ChatResponse = response.into_json().map_err(|err| {
+        let message = format!("invalid {default_model_label} response: {err}");
+        log::error!("{message}");
+        message
+    })?;
+    let used_model = response
+        .model
+        .unwrap_or_else(|| default_model_label.to_string());
+    let content = response
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{default_model_label} returned no choices"))?
+        .message
+        .content;
+    Ok((content, used_model))
+}
 
 pub fn edit_ulam_model(
     api_key: &str,

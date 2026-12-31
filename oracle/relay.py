@@ -21,10 +21,12 @@ import urllib.error
 import urllib.request
 
 ALLOWED_ROLES = {"system", "user", "assistant"}
-MAX_MESSAGES = 8
-MAX_MESSAGE_CHARS = 65536
-MAX_TOTAL_CHARS = 80000
-MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", "131072"))
+ALLOWED_IMAGE_MIME_TYPES = {"image/webp", "image/jpeg", "image/png"}
+MAX_MESSAGES = int(os.environ.get("MAX_MESSAGES", "40"))
+MAX_MESSAGE_CHARS = int(os.environ.get("MAX_MESSAGE_CHARS", "120000"))
+MAX_TOTAL_CHARS = int(os.environ.get("MAX_TOTAL_CHARS", "300000"))
+MAX_IMAGE_DATA_URL_CHARS = int(os.environ.get("MAX_IMAGE_DATA_URL_CHARS", "2000000"))
+MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", "4194304"))
 UPSTREAM_TIMEOUT_SECONDS = float(os.environ.get("UPSTREAM_TIMEOUT_SECONDS", "120"))
 DEFAULT_TEMPERATURE = float(os.environ.get("DEFAULT_TEMPERATURE", "0.2"))
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
@@ -129,7 +131,55 @@ class RequestValidationError(Exception):
         self.public_message = public_message
 
 
-def validate_messages(payload: object) -> list[dict[str, str]]:
+def sanitize_content(content: object) -> tuple[object, int]:
+    """Validate message content (plain string or text + data-URL image parts)."""
+    if isinstance(content, str):
+        if len(content) > MAX_MESSAGE_CHARS:
+            raise RequestValidationError(413, "Request too large")
+        return content, len(content)
+
+    if not isinstance(content, list) or len(content) == 0 or len(content) > 12:
+        raise RequestValidationError(400, "Bad request")
+
+    sanitized_parts: list[dict[str, object]] = []
+    text_chars = 0
+    for part in content:
+        if not isinstance(part, dict):
+            raise RequestValidationError(400, "Bad request")
+        part_type = part.get("type")
+        if part_type == "text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise RequestValidationError(400, "Bad request")
+            if len(text) > MAX_MESSAGE_CHARS:
+                raise RequestValidationError(413, "Request too large")
+            text_chars += len(text)
+            sanitized_parts.append({"type": "text", "text": text})
+        elif part_type == "image_url":
+            image_url = part.get("image_url")
+            if not isinstance(image_url, dict):
+                raise RequestValidationError(400, "Bad request")
+            url = image_url.get("url")
+            if not isinstance(url, str) or not url.startswith("data:"):
+                raise RequestValidationError(400, "Bad request")
+            if len(url) > MAX_IMAGE_DATA_URL_CHARS:
+                raise RequestValidationError(413, "Request too large")
+            header, separator, encoded = url.partition(",")
+            if not separator or not header.endswith(";base64") or not encoded:
+                raise RequestValidationError(400, "Bad request")
+            mime_type = header[len("data:") : -len(";base64")]
+            if mime_type not in ALLOWED_IMAGE_MIME_TYPES:
+                raise RequestValidationError(400, "Bad request")
+            sanitized_parts.append({"type": "image_url", "image_url": {"url": url}})
+        else:
+            raise RequestValidationError(400, "Bad request")
+
+    if text_chars > MAX_MESSAGE_CHARS:
+        raise RequestValidationError(413, "Request too large")
+    return sanitized_parts, text_chars
+
+
+def validate_messages(payload: object) -> list[dict[str, object]]:
     if not isinstance(payload, dict):
         raise RequestValidationError(400, "Bad request")
 
@@ -137,26 +187,24 @@ def validate_messages(payload: object) -> list[dict[str, str]]:
     if not isinstance(raw_messages, list) or len(raw_messages) == 0 or len(raw_messages) > MAX_MESSAGES:
         raise RequestValidationError(400, "Bad request")
 
-    sanitized_messages: list[dict[str, str]] = []
+    sanitized_messages: list[dict[str, object]] = []
     total_chars = 0
     for message in raw_messages:
         if not isinstance(message, dict):
             raise RequestValidationError(400, "Bad request")
         role = message.get("role")
-        content = message.get("content")
-        if role not in ALLOWED_ROLES or not isinstance(content, str):
+        if role not in ALLOWED_ROLES:
             raise RequestValidationError(400, "Bad request")
-        if len(content) > MAX_MESSAGE_CHARS:
-            raise RequestValidationError(413, "Request too large")
-        total_chars += len(content)
+        sanitized_content, message_chars = sanitize_content(message.get("content"))
+        total_chars += message_chars
         if total_chars > MAX_TOTAL_CHARS:
             raise RequestValidationError(413, "Request too large")
-        sanitized_messages.append({"role": role, "content": content})
+        sanitized_messages.append({"role": role, "content": sanitized_content})
 
     return sanitized_messages
 
 
-def call_lmstudio(sanitized_messages: list[dict[str, str]]) -> str:
+def call_lmstudio(sanitized_messages: list[dict[str, object]]) -> str:
     upstream_payload: dict[str, object] = {
         "messages": sanitized_messages,
         "temperature": DEFAULT_TEMPERATURE,

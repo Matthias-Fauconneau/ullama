@@ -11,6 +11,9 @@ use viewer::{LoadOptions, ViewerState, ViewerWidget, VulkanRenderer, cli, model}
 
 use crate::android_intent::{self, IncomingIntent};
 use crate::code_overlay::CodeOverlay;
+use crate::harness::{
+    self, CapturedViewImage, ExampleLibrary, HarnessEvent, HarnessMessage,
+};
 use crate::{gemini, openrouter};
 
 const CUBE_GLTF: &[u8] = include_bytes!("examples/cube.gltf");
@@ -165,7 +168,18 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
 
 enum BackgroundEvent {
     GlbReady(PathBuf),
-    ScriptUpdated { source: String, path: PathBuf },
+    ScriptUpdated {
+        source: String,
+        path: PathBuf,
+    },
+    TodoUpdated {
+        path: PathBuf,
+    },
+    ConversationUpdated {
+        script_path: PathBuf,
+        history: Vec<HarnessMessage>,
+    },
+    TurnFinished,
     ApiKeyReady(String),
     PromptText(String),
     PromptSubmit(String),
@@ -252,6 +266,38 @@ fn compile_ulam_to_glb(
     Ok(())
 }
 
+fn render_glb_to_webp(glb_path: &Path) -> Result<CapturedViewImage, String> {
+    use base64::Engine as _;
+
+    let load_options = LoadOptions::default();
+    let mut headless = viewer::render::HeadlessRenderer::load(glb_path, &load_options)
+        .map_err(|err| format!("failed to load GLB for view: {err}"))?;
+    let render_options = viewer::render::RenderOptions::default();
+    let output = headless
+        .render(&render_options)
+        .map_err(|err| format!("failed to render view: {err}"))?;
+    let image = output.image;
+    let width = image.width();
+    let height = image.height();
+    let rgba_bytes = match image.format {
+        viewer::render::CaptureFormat::Rgba8UnormSrgb => image.data,
+        _ => {
+            return Err("unsupported capture pixel format for WebP view".to_string());
+        }
+    };
+
+    let mut webp_bytes = Vec::new();
+    let encoder = image_webp::WebPEncoder::new(&mut webp_bytes);
+    encoder
+        .encode(&rgba_bytes, width, height, image_webp::ColorType::Rgba8)
+        .map_err(|err| format!("WebP encode failed: {err}"))?;
+
+    Ok(CapturedViewImage {
+        mime_type: "image/webp".to_string(),
+        base64_data: base64::engine::general_purpose::STANDARD.encode(webp_bytes),
+    })
+}
+
 fn spawn_jit_compile(
     common_path: PathBuf,
     script_path: PathBuf,
@@ -281,6 +327,7 @@ struct UllamaWidget {
     trigger: std::os::fd::OwnedFd,
     api_key: Option<String>,
     gemini_api_key: Option<String>,
+    conversation_histories: std::collections::HashMap<PathBuf, Vec<HarnessMessage>>,
     prompt: String,
     prompt_focused: bool,
     ime_height_px: i32,
@@ -539,8 +586,10 @@ impl UllamaWidget {
         android_intent::hide_prompt_keyboard(&self.android_app);
         let initial_model = if gemini_api_key.is_some() {
             gemini::PRIMARY_MODEL
-        } else {
+        } else if openrouter_api_key.is_some() {
             openrouter::PRIMARY_MODEL
+        } else {
+            "cloudflare-relay"
         };
         self.status = format!("Asking {initial_model}...");
 
@@ -549,77 +598,274 @@ impl UllamaWidget {
             self.llm_busy = false;
             return;
         };
+        let data_dir = self.data_dir.clone();
         let common_path = self.common_path.clone();
         let script_path = self.script_path.clone();
         let glb_path = script_path.with_extension("glb");
+        let mut history = self
+            .conversation_histories
+            .get(&script_path)
+            .cloned()
+            .unwrap_or_default();
+        let image_attachment = image_jpeg.map(|jpeg_bytes| {
+            use base64::Engine as _;
+            CapturedViewImage {
+                mime_type: "image/jpeg".to_string(),
+                base64_data: base64::engine::general_purpose::STANDARD.encode(jpeg_bytes),
+            }
+        });
 
         std::thread::spawn(move || {
-            let mut result = Err("no API key configured".to_string());
-            if let Some(ref key) = gemini_api_key {
-                result = match image_jpeg.as_deref() {
-                    Some(jpeg_bytes) => gemini::edit_ulam_model_with_image(
-                        key,
-                        &current_source,
-                        &prompt,
-                        jpeg_bytes,
-                    ),
-                    None => gemini::edit_ulam_model(key, &current_source, &prompt),
+            let library = ExampleLibrary::new(script_path.parent().map(|path| path.to_path_buf()));
+            let replay_logger = harness::ReplayLogger::open(&data_dir.join("logs"), &script_path);
+            let turn_start = Instant::now();
+            replay_logger.record(serde_json::json!({
+                "event": "turn_start",
+                "script_path": script_path.to_string_lossy(),
+                "prompt": prompt,
+                "has_image": image_attachment.is_some(),
+                "source_chars": current_source.len(),
+            }));
+
+            let last_compiled_source: std::cell::RefCell<Option<String>> =
+                std::cell::RefCell::new(None);
+            let step_counter = std::cell::Cell::new(0usize);
+
+            let call_model = |messages: &[HarnessMessage]| -> Result<(String, String), String> {
+                let step = step_counter.get();
+                step_counter.set(step + 1);
+                let replay_messages = harness::messages_to_replay_json(messages);
+
+                let try_provider = |provider_name: &str,
+                                    call: &dyn Fn() -> Result<(String, String), String>|
+                 -> Result<(String, String), String> {
+                    replay_logger.record(serde_json::json!({
+                        "event": "model_request",
+                        "step": step,
+                        "provider": provider_name,
+                        "message_count": messages.len(),
+                        "messages": replay_messages,
+                    }));
+                    let (result, latency_ms) = harness::measure_duration(call);
+                    match &result {
+                        Ok((content, used_model)) => {
+                            log::info!(
+                                "replay step={step} provider={provider_name} model={used_model} latency_ms={latency_ms} out_chars={}",
+                                content.len()
+                            );
+                            replay_logger.record(serde_json::json!({
+                                "event": "model_response",
+                                "step": step,
+                                "provider": provider_name,
+                                "model": used_model,
+                                "ok": true,
+                                "latency_ms": latency_ms,
+                                "output_chars": content.len(),
+                                "content": content,
+                            }));
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "replay step={step} provider={provider_name} failed latency_ms={latency_ms}: {err}"
+                            );
+                            replay_logger.record(serde_json::json!({
+                                "event": "model_response",
+                                "step": step,
+                                "provider": provider_name,
+                                "ok": false,
+                                "latency_ms": latency_ms,
+                                "error": err,
+                            }));
+                        }
+                    }
+                    result
                 };
-            }
-            if result.is_err()
-                && let Some(ref key) = openrouter_api_key
-            {
-                if gemini_api_key.is_some() {
-                    let _ = tx.send(BackgroundEvent::Status(format!(
-                        "Fallback: asking {}...",
-                        openrouter::PRIMARY_MODEL
-                    )));
+
+                let mut result: Result<(String, String), String> =
+                    Err("no provider configured".to_string());
+
+                // 1. Gemini (if user configured a key)
+                if let Some(ref key) = gemini_api_key {
+                    result = try_provider("gemini", &|| gemini::send_messages(key, messages));
+                }
+
+                // 2. OpenRouter (if user configured a key)
+                if result.is_err()
+                    && let Some(ref key) = openrouter_api_key
+                {
+                    if gemini_api_key.is_some() {
+                        let _ = tx.send(BackgroundEvent::Status(format!(
+                            "Fallback: asking {}...",
+                            openrouter::PRIMARY_MODEL
+                        )));
+                        let _ = ui::trigger(&trigger);
+                    }
+                    result = try_provider("openrouter", &|| {
+                        openrouter::send_messages(key, messages)
+                    });
+                }
+
+                // 3. Cloudflare Worker relay (fast zero-setup default)
+                if result.is_err() {
+                    if gemini_api_key.is_some() || openrouter_api_key.is_some() {
+                        let _ = tx.send(BackgroundEvent::Status(
+                            "Fallback: asking cloudflare-relay...".to_string(),
+                        ));
+                        let _ = ui::trigger(&trigger);
+                    }
+                    result = try_provider("cloudflare-relay", &|| {
+                        openrouter::send_messages_via_cloudflare_relay(messages)
+                    });
+                }
+
+                // 4. Oracle LM Studio relay (last fallback — slower local inference)
+                if result.is_err() {
+                    let _ = tx.send(BackgroundEvent::Status(
+                        "Fallback: asking oracle-relay...".to_string(),
+                    ));
+                    let _ = ui::trigger(&trigger);
+                    result = try_provider("oracle-relay", &|| {
+                        openrouter::send_messages_via_oracle_relay(messages)
+                    });
+                }
+
+                result
+            };
+
+            let render_view = |latest_source: &str| -> Result<CapturedViewImage, String> {
+                let needs_compile = last_compiled_source.borrow().as_deref() != Some(latest_source)
+                    || !glb_path.is_file();
+                if needs_compile {
+                    std::fs::write(&script_path, latest_source)
+                        .map_err(|err| format!("write failed: {err}"))?;
+                    let (compile_result, compile_latency_ms) =
+                        harness::measure_duration(|| {
+                            compile_ulam_to_glb(&common_path, &script_path, &glb_path)
+                        });
+                    replay_logger.record(serde_json::json!({
+                        "event": "jit_compile",
+                        "reason": "view",
+                        "ok": compile_result.is_ok(),
+                        "latency_ms": compile_latency_ms,
+                        "error": compile_result.as_ref().err(),
+                    }));
+                    compile_result?;
+                    *last_compiled_source.borrow_mut() = Some(latest_source.to_string());
+                    let _ = tx.send(BackgroundEvent::GlbReady(glb_path.clone()));
                     let _ = ui::trigger(&trigger);
                 }
-                result = match image_jpeg.as_deref() {
-                    Some(jpeg_bytes) => openrouter::edit_ulam_model_with_image(
-                        key,
-                        &current_source,
-                        &prompt,
-                        jpeg_bytes,
-                    ),
-                    None => openrouter::edit_ulam_model(key, &current_source, &prompt),
-                };
-            }
-            if result.is_err() {
-                result = match image_jpeg.as_deref() {
-                    Some(jpeg_bytes) => openrouter::edit_ulam_model_with_image_via_relay(
-                        &current_source,
-                        &prompt,
-                        jpeg_bytes,
-                    ),
-                    None => openrouter::edit_ulam_model_via_relay(&current_source, &prompt),
-                };
-            }
-            match result {
-                Ok((new_source, used_model)) => {
+                let (view_result, view_latency_ms) =
+                    harness::measure_duration(|| render_glb_to_webp(&glb_path));
+                replay_logger.record(serde_json::json!({
+                    "event": "view_rendered",
+                    "ok": view_result.is_ok(),
+                    "latency_ms": view_latency_ms,
+                    "base64_len": view_result.as_ref().ok().map(|image| image.base64_data.len()),
+                    "error": view_result.as_ref().err(),
+                }));
+                view_result
+            };
+
+            let on_event = |event: HarnessEvent| match event {
+                HarnessEvent::Status(status) => {
+                    let _ = tx.send(BackgroundEvent::Status(status));
+                    let _ = ui::trigger(&trigger);
+                }
+                HarnessEvent::ScriptWritten(new_source) => {
                     if let Err(err) = std::fs::write(&script_path, &new_source) {
                         let _ = tx.send(BackgroundEvent::Error(format!("write failed: {err}")));
                         let _ = ui::trigger(&trigger);
                         return;
                     }
                     let _ = tx.send(BackgroundEvent::ScriptUpdated {
-                        source: new_source,
+                        source: new_source.clone(),
                         path: script_path.clone(),
                     });
-                    let _ = tx.send(BackgroundEvent::Status(format!(
-                        "JIT compiling ({used_model})..."
-                    )));
+                    let _ = tx.send(BackgroundEvent::Status("JIT compiling...".to_string()));
                     let _ = ui::trigger(&trigger);
-
-                    match compile_ulam_to_glb(&common_path, &script_path, &glb_path) {
+                    let (compile_result, compile_latency_ms) =
+                        harness::measure_duration(|| {
+                            compile_ulam_to_glb(&common_path, &script_path, &glb_path)
+                        });
+                    replay_logger.record(serde_json::json!({
+                        "event": "script_written",
+                        "source_chars": new_source.len(),
+                        "compile_ok": compile_result.is_ok(),
+                        "compile_latency_ms": compile_latency_ms,
+                        "error": compile_result.as_ref().err(),
+                    }));
+                    match compile_result {
                         Ok(()) => {
-                            let _ = tx.send(BackgroundEvent::GlbReady(glb_path));
+                            *last_compiled_source.borrow_mut() = Some(new_source);
+                            let _ = tx.send(BackgroundEvent::GlbReady(glb_path.clone()));
                         }
                         Err(err) => {
                             let _ = tx.send(BackgroundEvent::Error(err));
                         }
                     }
+                    let _ = ui::trigger(&trigger);
+                }
+                HarnessEvent::TodoWritten { path, content } => {
+                    let write_result = std::fs::write(&path, &content);
+                    replay_logger.record(serde_json::json!({
+                        "event": "todo_written",
+                        "path": path.to_string_lossy(),
+                        "ok": write_result.is_ok(),
+                        "chars": content.len(),
+                    }));
+                    match write_result {
+                        Ok(()) => {
+                            let _ = tx.send(BackgroundEvent::TodoUpdated { path });
+                        }
+                        Err(err) => {
+                            log::warn!("TODO write failed: {err}");
+                        }
+                    }
+                    let _ = ui::trigger(&trigger);
+                }
+            };
+
+            let outcome = harness::run_turn(
+                &mut history,
+                &script_path,
+                &current_source,
+                &prompt,
+                image_attachment,
+                &library,
+                call_model,
+                render_view,
+                on_event,
+            );
+            let total_latency_ms = turn_start.elapsed().as_millis() as u64;
+            replay_logger.record(serde_json::json!({
+                "event": "turn_end",
+                "ok": outcome.is_ok(),
+                "total_latency_ms": total_latency_ms,
+                "steps": step_counter.get(),
+                "wrote_script": outcome.as_ref().ok().map(|turn| turn.wrote_script),
+                "last_model": outcome.as_ref().ok().map(|turn| turn.last_model.clone()),
+                "error": outcome.as_ref().err(),
+            }));
+            log::info!(
+                "replay turn_end total_latency_ms={total_latency_ms} steps={} log={}",
+                step_counter.get(),
+                replay_logger.path().display()
+            );
+
+            let _ = tx.send(BackgroundEvent::ConversationUpdated {
+                script_path: script_path.clone(),
+                history,
+            });
+            let _ = tx.send(BackgroundEvent::TurnFinished);
+
+            match outcome {
+                Ok(turn) => {
+                    let message = if turn.wrote_script {
+                        format!("Updated ({})", turn.last_model)
+                    } else {
+                        format!("Done ({})", turn.last_model)
+                    };
+                    let _ = tx.send(BackgroundEvent::Status(message));
                 }
                 Err(err) => {
                     let hint = if gemini_api_key.is_none() && err.contains("429") {
@@ -723,8 +969,9 @@ impl Widget for UllamaWidget {
                             let _ = w.watch(&glb_path, RecursiveMode::NonRecursive);
                         }
                         self.viewer = ViewerWidget::new(renderer, state, glb_path, rx, watcher);
-                        self.llm_busy = false;
-                        self.status.clear();
+                        if !self.llm_busy {
+                            self.status.clear();
+                        }
                         need_paint = true;
                     }
                     BackgroundEvent::ScriptUpdated { source, path } => {
@@ -733,6 +980,22 @@ impl Widget for UllamaWidget {
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_source(source, spans);
                         }
+                        need_paint = true;
+                    }
+                    BackgroundEvent::TodoUpdated { path } => {
+                        if let Some(name) = path.file_name() {
+                            self.status = format!("Updated {}", name.to_string_lossy());
+                        }
+                        need_paint = true;
+                    }
+                    BackgroundEvent::ConversationUpdated {
+                        script_path,
+                        history,
+                    } => {
+                        self.conversation_histories.insert(script_path, history);
+                    }
+                    BackgroundEvent::TurnFinished => {
+                        self.llm_busy = false;
                         need_paint = true;
                     }
                     BackgroundEvent::ApiKeyReady(key) => {
@@ -1194,6 +1457,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 trigger: trigger_for_widget,
                 api_key,
                 gemini_api_key,
+                conversation_histories: std::collections::HashMap::new(),
                 prompt: String::new(),
                 prompt_focused: false,
                 ime_height_px: 0,

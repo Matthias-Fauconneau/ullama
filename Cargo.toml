@@ -17,6 +17,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.14"
+image-webp = "0.2.5"
 jni = "0.22"
 notify = "*"
 ui = { git = "https://github.com/Matthias-Fauconneau/ui", features = ["text"] }

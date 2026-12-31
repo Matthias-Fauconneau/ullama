@@ -41,7 +41,7 @@ __PUBLIC_DOMAIN__ {
 	}
 	handle @chat_completions {
 		request_body {
-			max_size 128KB
+			max_size 4MB
 		}
 		reverse_proxy 127.0.0.1:8080 {
 			header_up X-Real-IP {remote_host}

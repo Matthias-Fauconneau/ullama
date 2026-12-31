@@ -77,7 +77,7 @@ struct Part {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InlineData {
-    mime_type: &'static str,
+    mime_type: String,
     data: String,
 }
 
@@ -158,7 +158,7 @@ pub fn edit_ulam_model_with_image(
                 Part {
                     text: None,
                     inline_data: Some(InlineData {
-                        mime_type: "image/jpeg",
+                        mime_type: "image/jpeg".to_string(),
                         data: encoded_image,
                     }),
                 },
@@ -194,7 +194,96 @@ fn send_with_fallback(
     Err(last_error)
 }
 
+pub fn send_messages(
+    api_key: &str,
+    messages: &[crate::harness::HarnessMessage],
+) -> Result<(String, String), String> {
+    let mut system_text = String::new();
+    let mut contents = Vec::new();
+
+    for message in messages {
+        if message.role == "system" {
+            let text = message.plain_text();
+            if !text.is_empty() {
+                if !system_text.is_empty() {
+                    system_text.push_str("\n\n");
+                }
+                system_text.push_str(&text);
+            }
+            continue;
+        }
+        let role = if message.role == "assistant" {
+            "model"
+        } else {
+            "user"
+        };
+        let mut parts = Vec::new();
+        for part in &message.parts {
+            match part {
+                crate::harness::HarnessPart::Text(text) => {
+                    parts.push(Part {
+                        text: Some(text.clone()),
+                        inline_data: None,
+                    });
+                }
+                crate::harness::HarnessPart::ImageDataUrl {
+                    mime_type,
+                    base64_data,
+                } => {
+                    parts.push(Part {
+                        text: None,
+                        inline_data: Some(InlineData {
+                            mime_type: mime_type.clone(),
+                            data: base64_data.clone(),
+                        }),
+                    });
+                }
+            }
+        }
+        if !parts.is_empty() {
+            contents.push(Content { role, parts });
+        }
+    }
+
+    if system_text.is_empty() {
+        system_text = SYSTEM_PROMPT.to_string();
+    }
+
+    let payload = GenerateContentRequest {
+        system_instruction: SystemInstruction {
+            parts: vec![TextPart { text: system_text }],
+        },
+        contents,
+    };
+    let base_url = "https://generativelanguage.googleapis.com/v1beta/models";
+    let mut last_error = String::new();
+    for model in FALLBACK_MODELS {
+        let endpoint = format!("{base_url}/{model}:generateContent");
+        match send_generate_content_raw(&endpoint, api_key, &payload) {
+            Ok(text) => return Ok((text, model.to_string())),
+            Err((retryable, err)) => {
+                log::warn!("Gemini model {model} failed (retryable={retryable}): {err}");
+                last_error = err;
+                if !retryable {
+                    return Err(last_error);
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
 fn send_generate_content(
+    endpoint: &str,
+    api_key: &str,
+    payload: &GenerateContentRequest,
+) -> Result<String, (bool, String)> {
+    let text = send_generate_content_raw(endpoint, api_key, payload)?;
+    openrouter::extract_code_block(&text)
+        .ok_or_else(|| (false, "Gemini response did not contain a code block".to_string()))
+}
+
+fn send_generate_content_raw(
     endpoint: &str,
     api_key: &str,
     payload: &GenerateContentRequest,
@@ -247,8 +336,7 @@ fn send_generate_content(
         })
         .unwrap_or_default();
 
-    openrouter::extract_code_block(&text)
-        .ok_or_else(|| (false, "Gemini response did not contain a code block".to_string()))
+    Ok(text)
 }
 
 fn truncate_for_display(text: &str, max_chars: usize) -> String {
@@ -356,7 +444,7 @@ mod tests {
                     Part {
                         text: None,
                         inline_data: Some(InlineData {
-                            mime_type: "image/jpeg",
+                            mime_type: "image/jpeg".to_string(),
                             data: BASE64_STANDARD.encode([0xFFu8, 0xD8, 0xFF, 0xE0]),
                         }),
                     },
