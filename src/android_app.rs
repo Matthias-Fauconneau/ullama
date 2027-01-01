@@ -1239,6 +1239,7 @@ struct UllamaWidget {
     dragging_code: bool,
     last_touch_y: i32,
     code_swipe_start: Option<int2>,
+    calm_guard_enabled: bool,
     calm_down_until: Option<Instant>,
     spin_energy: f32,
     last_viewer_motion: Option<(Instant, int2, f32)>,
@@ -2909,40 +2910,43 @@ impl Widget for UllamaWidget {
                 }
             }
         }
-        if !is_open && matches!(event, Event::CrowdTouch { .. }) {
-            self.calm_down_until = Some(Instant::now() + std::time::Duration::from_secs(2));
-            self.spin_energy = 0.0;
-            self.last_viewer_motion = None;
-            self.viewer.reset_view();
-            if let Some(overlay) = self.overlay.as_mut() {
-                overlay.set_calm_down_active(true);
+        if self.calm_guard_enabled && !is_open && let Event::CrowdTouch { pointer_count, max_touch_major } = event {
+            // Lenient check: only pause on 4+ fingers (two kids) or a large palm press.
+            if *pointer_count >= 4 || *max_touch_major > 260.0 {
+                self.calm_down_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+                self.spin_energy = 0.0;
+                self.last_viewer_motion = None;
+                self.viewer.reset_view();
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_calm_down_active(true);
+                }
+                return Ok(true);
             }
-            return Ok(true);
         }
-        if !is_open && let Some(until) = self.calm_down_until && Instant::now() < until {
+        if self.calm_guard_enabled && !is_open && let Some(until) = self.calm_down_until && Instant::now() < until {
             // Smoothly block wild viewer drags while calming down.
             if matches!(event, Event::Motion { .. } | Event::Pinch { .. }) {
                 return Ok(false);
             }
         }
-        if !is_open && let Event::Motion { position, buttons } = event && (buttons & 1) != 0 {
+        if self.calm_guard_enabled && !is_open && let Event::Motion { position, buttons } = event && (buttons & 1) != 0 {
             let now = Instant::now();
             if let Some((prev_time, prev_pos, prev_dx)) = self.last_viewer_motion {
                 let dt = now.duration_since(prev_time).as_secs_f32().max(0.004);
                 let dx = (position.x - prev_pos.x) as f32;
                 let dy = (position.y - prev_pos.y) as f32;
                 let speed = (dx * dx + dy * dy).sqrt() / dt;
-                // Decay energy over time; spike on frantic speed or violent horizontal reversals.
-                self.spin_energy = (self.spin_energy - dt * 1.8).max(0.0);
-                if speed > 2200.0 {
-                    self.spin_energy += (speed - 2200.0) / 1800.0 * dt * 6.0;
+                // Lenient decay/thresholds so normal fast spinning never triggers pause.
+                self.spin_energy = (self.spin_energy - dt * 3.0).max(0.0);
+                if speed > 5000.0 {
+                    self.spin_energy += (speed - 5000.0) / 2500.0 * dt * 4.0;
                 }
-                if prev_dx * dx < 0.0 && dx.abs() > 35.0 {
-                    self.spin_energy += 0.45;
+                if prev_dx * dx < 0.0 && dx.abs() > 80.0 {
+                    self.spin_energy += 0.25;
                 }
                 self.last_viewer_motion = Some((now, *position, dx));
-                if self.spin_energy >= 3.0 {
-                    self.calm_down_until = Some(now + std::time::Duration::from_secs(2));
+                if self.spin_energy >= 6.0 {
+                    self.calm_down_until = Some(now + std::time::Duration::from_millis(1200));
                     self.spin_energy = 0.0;
                     self.last_viewer_motion = None;
                     self.viewer.reset_view();
@@ -3118,6 +3122,9 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| SpeechLanguage::from_bcp47(&s))
         .unwrap_or(SpeechLanguage::English);
+    let calm_guard_enabled = std::fs::read_to_string(data_dir.join("calm_mode.txt"))
+        .ok()
+        .is_some_and(|s| matches!(s.trim(), "1" | "true" | "on"));
     let mut overlay_value = CodeOverlay::new(initial_source, highlighted_spans, true);
     overlay_value.set_speech_language(initial_speech_language);
     let overlay = Some(overlay_value);
@@ -3182,6 +3189,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 dragging_code: false,
                 last_touch_y: 0,
                 code_swipe_start: None,
+                calm_guard_enabled,
                 calm_down_until: None,
                 spin_energy: 0.0,
                 last_viewer_motion: None,
