@@ -7,8 +7,8 @@ use ui::{
     Commands, Context, Image, ImageView, Result as UiResult,
     image::{rgb, rgba8},
     size,
-    canvas::Canvas,
-    text::{self, Attribute, Borrowed, FontStyle, OverlayPass, Style, View},
+    canvas::{Canvas, rgba8_to_linear},
+    text::{self, Attribute, Borrowed, FontStyle, Style, View},
     vector::{num::Ratio, xy},
 };
 
@@ -125,6 +125,79 @@ struct QueuedText {
     clip_rect: [f32; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SpriteKey {
+    Key { radius: i32, color: [u8; 4] },
+    Cog { radius_bits: u32, color: [u8; 4] },
+    Mic { radius: i32 },
+    Sparkles { radius: i32 },
+    ViewModeSphere { radius: i32, mode: u8 },
+}
+
+enum OverlayCommand {
+    RoundedRect {
+        rect: [f32; 4],
+        radius: f32,
+        color: [f32; 4],
+        clip: [f32; 4],
+    },
+    Line {
+        start: [f32; 2],
+        end: [f32; 2],
+        thickness: f32,
+        color: [f32; 4],
+        clip: [f32; 4],
+    },
+    Thumbnail {
+        name: String,
+        rect: [f32; 4],
+        clip: [f32; 4],
+    },
+    Sprite {
+        key: SpriteKey,
+        rect: [f32; 4],
+        clip: [f32; 4],
+    },
+    Text(QueuedText),
+}
+
+struct OverlaySurface {
+    size: size,
+    commands: Vec<OverlayCommand>,
+}
+
+impl OverlaySurface {
+    fn new(size: size) -> Self {
+        Self {
+            size,
+            commands: Vec::new(),
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut Self {
+        self
+    }
+
+    fn full_clip(&self) -> [f32; 4] {
+        [0.0, 0.0, self.size.x as f32, self.size.y as f32]
+    }
+}
+
+fn premultiply_sprite(img: &mut Image<Box<[rgba8]>>) {
+    for px in img.data.iter_mut() {
+        let a = px.a as u16;
+        if a == 0 {
+            px.r = 0;
+            px.g = 0;
+            px.b = 0;
+        } else if a < 255 {
+            px.r = ((px.r as u16 * a + 127) / 255) as u8;
+            px.g = ((px.g as u16 * a + 127) / 255) as u8;
+            px.b = ((px.b as u16 * a + 127) / 255) as u8;
+        }
+    }
+}
+
 pub struct CodeOverlay {
     source: String,
     style: Vec<Attribute<Style>>,
@@ -145,15 +218,16 @@ pub struct CodeOverlay {
     cached_ime_height_px: i32,
     dirty: bool,
     last_thumb_rebuild: Option<std::time::Instant>,
-    cached_image: Option<Image<Box<[rgba8]>>>,
-    gpu_pass: Option<OverlayPass>,
     hud_dirty: bool,
     cached_hud_overlay_open: bool,
-    hud_image: Option<Image<Box<[rgba8]>>>,
-    hud_pass: Option<OverlayPass>,
     canvas: Option<Canvas>,
-    panel_text_draws: Vec<QueuedText>,
-    hud_text_draws: Vec<QueuedText>,
+    panel_commands: Vec<OverlayCommand>,
+    hud_commands: Vec<OverlayCommand>,
+    panel_ready: bool,
+    hud_ready: bool,
+    thumbnail_slots: HashMap<String, (u32, u32, u32)>,
+    dirty_thumbnails: HashSet<String>,
+    sprite_slots: HashMap<SpriteKey, u32>,
     line_height_px: i32,
     font_scale: f32,
     handle_width: i32,
@@ -233,15 +307,16 @@ impl CodeOverlay {
             cached_ime_height_px: 0,
             dirty: true,
             last_thumb_rebuild: None,
-            cached_image: None,
-            gpu_pass: None,
             hud_dirty: true,
             cached_hud_overlay_open: true,
-            hud_image: None,
-            hud_pass: None,
             canvas: None,
-            panel_text_draws: Vec::new(),
-            hud_text_draws: Vec::new(),
+            panel_commands: Vec::new(),
+            hud_commands: Vec::new(),
+            panel_ready: false,
+            hud_ready: false,
+            thumbnail_slots: HashMap::new(),
+            dirty_thumbnails: HashSet::new(),
+            sprite_slots: HashMap::new(),
             line_height_px: 28,
             font_scale: 1.0,
             handle_width: 48,
@@ -656,6 +731,7 @@ impl CodeOverlay {
         self.compiling_thumbnails.remove(&name);
         self.failed_thumbnails.remove(&name);
         self.failed_thumbnail_reasons.remove(&name);
+        self.dirty_thumbnails.insert(name.clone());
         self.model_thumbnails.insert(
             name,
             ModelThumbnail {
@@ -679,6 +755,7 @@ impl CodeOverlay {
         self.compiling_thumbnails.remove(&name);
         self.failed_thumbnails.remove(&name);
         self.failed_thumbnail_reasons.remove(&name);
+        self.dirty_thumbnails.insert(name.clone());
         self.model_thumbnails.insert(
             name,
             ModelThumbnail {
@@ -905,7 +982,7 @@ impl CodeOverlay {
         let expanded_prompt = prompt_focused && has_key;
         let overlay_open = open_progress > 0.5;
         let need_rebuild = self.dirty
-            || self.cached_image.is_none()
+            || !self.panel_ready
             || self.cached_size != view_size
             || self.cached_scroll_y != scroll_y
             || self.cached_status != status
@@ -914,11 +991,8 @@ impl CodeOverlay {
             || self.cached_prompt_focused != prompt_focused
             || self.cached_ime_height_px != ime_height_px;
 
-        // While the model grid is open and thumbnails are streaming in, avoid
-        // rebuilding the entire multi-megapixel grid image more than ~3x/sec so
-        // the UI thread stays responsive to touch/scroll events (no ANR).
         let need_hud_rebuild = self.hud_dirty
-            || self.hud_image.is_none()
+            || !self.hud_ready
             || self.cached_size != view_size
             || self.cached_prompt_focused != prompt_focused
             || self.cached_has_key != has_key
@@ -934,104 +1008,114 @@ impl CodeOverlay {
                 prompt_focused,
                 ime_height_px,
             );
-            if self.gpu_pass.is_none() {
-                self.gpu_pass = Some(OverlayPass::new(context)?);
-            }
-            if let (Some(pass), Some(img)) = (self.gpu_pass.as_mut(), self.cached_image.as_ref()) {
-                pass.upload(context, commands, img.as_ref())?;
-            }
             if self.model_picker_open {
                 self.last_thumb_rebuild = Some(std::time::Instant::now());
             }
+            self.panel_ready = true;
             self.dirty = false;
         }
 
         if need_hud_rebuild {
             self.rebuild_hud_image(view_size, expanded_prompt, overlay_open, has_key);
-            if self.hud_pass.is_none() {
-                self.hud_pass = Some(OverlayPass::new(context)?);
-            }
-            if let (Some(pass), Some(img)) = (self.hud_pass.as_mut(), self.hud_image.as_ref()) {
-                pass.upload(context, commands, img.as_ref())?;
-            }
             self.cached_hud_overlay_open = overlay_open;
+            self.hud_ready = true;
             self.hud_dirty = false;
         }
 
+        if self.canvas.is_none() {
+            self.canvas = Some(Canvas::new(context)?);
+        }
         let offset_x = if expanded_prompt {
             0.0
         } else {
             self.panel_offset_x(view_size, open_progress)
         };
-        if self.canvas.is_none() {
-            self.canvas = Some(Canvas::new(context)?);
-        }
-        if self.clear_background
-            && let Some(canvas) = self.canvas.as_mut()
-        {
-            // Clear swapchain target when the 3D viewer skipped rendering so sliding
-            // the overlay does not leave stale pixels behind.
-            canvas.begin_frame();
-            canvas.flush(context, commands, target.clone(), true)?;
-        }
-        if let Some(pass) = self.gpu_pass.as_mut() {
-            pass.draw(context, commands, target.clone(), offset_x)?;
-        }
-        if let Some(canvas) = self.canvas.as_mut()
-            && !self.panel_text_draws.is_empty()
-        {
-            canvas.begin_frame();
-            for item in &self.panel_text_draws {
-                let view = View {
-                    font: text::default_font(),
-                    color: item.color,
-                    data: Borrowed {
-                        text: item.text.as_str(),
-                        style: &item.style,
-                    },
-                    size: None,
-                };
-                let scale_f = item.scale.num as f32 / item.scale.div.max(1) as f32;
-                let offset = xy {
-                    x: ((item.offset_px[0] + offset_x) / scale_f).round() as i32,
-                    y: (item.offset_px[1] / scale_f).round() as i32,
-                };
-                let clip = [
-                    item.clip_rect[0] + offset_x,
-                    item.clip_rect[1],
-                    item.clip_rect[2] + offset_x,
-                    item.clip_rect[3],
-                ];
-                canvas.push_text(context, &view, view_size, item.scale, offset, clip)?;
+        let canvas = self.canvas.as_mut().unwrap();
+
+        // Upload any newly loaded or updated thumbnails to bindless color texture slots.
+        if !self.dirty_thumbnails.is_empty() {
+            let names: Vec<String> = self.dirty_thumbnails.drain().collect();
+            for name in names {
+                if let Some(thumb) = self.model_thumbnails.get(&name)
+                    && thumb.width > 0
+                    && thumb.height > 0
+                {
+                    let raw_bytes: &[u8] = match &thumb.rgba {
+                        ThumbnailData::Owned(v) => v.as_slice(),
+                        ThumbnailData::Mapped(m) => m.as_ref(),
+                    };
+                    let pixels: Vec<rgba8> = raw_bytes
+                        .chunks_exact(4)
+                        .map(|c| {
+                            let a = c[3] as u16;
+                            rgba8 {
+                                r: ((c[0] as u16 * a + 127) / 255) as u8,
+                                g: ((c[1] as u16 * a + 127) / 255) as u8,
+                                b: ((c[2] as u16 * a + 127) / 255) as u8,
+                                a: c[3],
+                            }
+                        })
+                        .collect();
+                    let img = Image::new(
+                        xy {
+                            x: thumb.width,
+                            y: thumb.height,
+                        },
+                        pixels.as_slice(),
+                    );
+                    if let Some(&(slot, _, _)) = self.thumbnail_slots.get(&name) {
+                        canvas.update_color_image(context, slot, img)?;
+                        self.thumbnail_slots
+                            .insert(name, (slot, thumb.width, thumb.height));
+                    } else {
+                        let slot = canvas.register_color_image(context, img)?;
+                        self.thumbnail_slots
+                            .insert(name, (slot, thumb.width, thumb.height));
+                    }
+                }
             }
-            canvas.flush(context, commands, target.clone(), false)?;
         }
-        if let Some(pass) = self.hud_pass.as_mut() {
-            pass.draw(context, commands, target.clone(), 0.0)?;
-        }
-        if let Some(canvas) = self.canvas.as_mut()
-            && !self.hud_text_draws.is_empty()
-        {
-            canvas.begin_frame();
-            for item in &self.hud_text_draws {
-                let view = View {
-                    font: text::default_font(),
-                    color: item.color,
-                    data: Borrowed {
-                        text: item.text.as_str(),
-                        style: &item.style,
-                    },
-                    size: None,
-                };
-                let scale_f = item.scale.num as f32 / item.scale.div.max(1) as f32;
-                let offset = xy {
-                    x: (item.offset_px[0] / scale_f).round() as i32,
-                    y: (item.offset_px[1] / scale_f).round() as i32,
-                };
-                canvas.push_text(context, &view, view_size, item.scale, offset, item.clip_rect)?;
+
+        // Pre-upload any procedural icon sprites referenced by panel or HUD commands.
+        for cmd in self.panel_commands.iter().chain(self.hud_commands.iter()) {
+            if let OverlayCommand::Sprite { key, .. } = cmd
+                && !self.sprite_slots.contains_key(key)
+            {
+                let mut sprite = rasterize_icon_sprite(*key);
+                premultiply_sprite(&mut sprite);
+                let slot = canvas.register_color_image(context, sprite.as_ref())?;
+                self.sprite_slots.insert(*key, slot);
             }
+        }
+
+        // Panel layer (single instanced bindless draw call, clears target when viewer skipped).
+        canvas.begin_frame();
+        emit_overlay_commands(
+            context,
+            canvas,
+            &self.panel_commands,
+            &self.thumbnail_slots,
+            &self.sprite_slots,
+            view_size,
+            offset_x,
+        )?;
+        canvas.flush(context, commands, target.clone(), self.clear_background)?;
+
+        // HUD layer (single instanced bindless draw call at x = 0).
+        if !self.hud_commands.is_empty() {
+            canvas.begin_frame();
+            emit_overlay_commands(
+                context,
+                canvas,
+                &self.hud_commands,
+                &self.thumbnail_slots,
+                &self.sprite_slots,
+                view_size,
+                0.0,
+            )?;
             canvas.flush(context, commands, target, false)?;
         }
+
         Ok(())
     }
 
@@ -1042,15 +1126,7 @@ impl CodeOverlay {
         overlay_open: bool,
         has_key: bool,
     ) {
-        let mut hud_img = Image::fill(
-            view_size,
-            rgba8 {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
-            },
-        );
+        let mut hud_img = OverlaySurface::new(view_size);
         self.bug_rect = [0, 0, 0, 0];
         self.models_rect = [0, 0, 0, 0];
         self.parts_rect = [0, 0, 0, 0];
@@ -1059,7 +1135,6 @@ impl CodeOverlay {
         self.submit_rect = [0, 0, 0, 0];
         self.language_rect = [0, 0, 0, 0];
         self.code_toggle_rect = [0, 0, 0, 0];
-        self.hud_text_draws.clear();
         self.hud_prompt_rect = [0, 0, 0, 0];
         self.hud_mic_rect = [0, 0, 0, 0];
         self.hud_camera_rect = [0, 0, 0, 0];
@@ -1080,7 +1155,6 @@ impl CodeOverlay {
                 self.language_rect = [lang_x0, by0, lang_x1, by1];
                 draw_language_button(
                     &mut hud_img.as_mut(),
-                    &mut self.hud_text_draws,
                     view_size,
                     lang_x0,
                     by0,
@@ -1095,8 +1169,7 @@ impl CodeOverlay {
                     self.code_toggle_rect = [code_x0, by0, code_x1, by1];
                     draw_code_toggle_button(
                         &mut hud_img.as_mut(),
-                        &mut self.hud_text_draws,
-                        view_size,
+                            view_size,
                         code_x0,
                         by0,
                         code_x1,
@@ -1385,8 +1458,7 @@ impl CodeOverlay {
             );
         }
 
-        premultiply_alpha(&mut hud_img.as_mut());
-        self.hud_image = Some(hud_img);
+        self.hud_commands = hud_img.commands;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1400,7 +1472,6 @@ impl CodeOverlay {
         prompt_focused: bool,
         ime_height_px: i32,
     ) {
-        self.panel_text_draws.clear();
         let font = text::default_font();
         let base_pixel_height = (view_size.y / 56).clamp(24, 56) as f32;
         let target_pixel_height = (base_pixel_height * self.font_scale)
@@ -1424,24 +1495,22 @@ impl CodeOverlay {
         let approx_char_w = (target_pixel_height as i32 * 3) / 5;
         let cap_center_fix = scale.iceil(font[0].ascender() as i32) / 2;
 
-        let mut img = Image::fill(
-            view_size,
-            if self.opaque_backdrop {
+        let mut img = OverlaySurface::new(view_size);
+        if self.opaque_backdrop {
+            fill_rect(
+                &mut img,
+                0,
+                0,
+                view_size.x as i32,
+                view_size.y as i32,
                 rgba8 {
                     r: 22,
                     g: 27,
                     b: 34,
                     a: 255,
-                }
-            } else {
-                rgba8 {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 0,
-                }
-            },
-        );
+                },
+            );
+        }
 
         let expanded_content_top = top_inset;
         self.status_rect = [0, 0, 0, 0];
@@ -1492,7 +1561,6 @@ impl CodeOverlay {
                 let max_sx1 = cx0 - 16;
                 self.status_rect = draw_status_pill(
                     &mut img.as_mut(),
-                    &mut self.panel_text_draws,
                     view_size,
                     scale,
                     line_height_px,
@@ -1523,16 +1591,15 @@ impl CodeOverlay {
             let max_lines = ((py1 - py0) / line_height_px.max(1)).max(1) as usize;
             let start = wrapped.len().saturating_sub(max_lines);
             let visible = wrapped[start..].join("\n");
-            self.panel_text_draws.push(QueuedText {
+            img.commands.push(OverlayCommand::Text(QueuedText {
                 text: visible,
                 style: Vec::new(),
                 color: text::default_color(),
                 scale,
                 offset_px: [px0 as f32, py0 as f32],
                 clip_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
-            });
+            }));
 
-            premultiply_alpha(&mut img.as_mut());
             self.cached_size = view_size;
             self.cached_scroll_y = scroll_y;
             self.cached_status = status.to_string();
@@ -1540,7 +1607,7 @@ impl CodeOverlay {
             self.cached_has_key = has_key;
             self.cached_prompt_focused = prompt_focused;
             self.cached_ime_height_px = ime_height_px;
-            self.cached_image = Some(img);
+            self.panel_commands = img.commands;
             return;
         } else {
             // Translucent dark slate code panel starting immediately right of the handle edge.
@@ -1851,15 +1918,8 @@ impl CodeOverlay {
                             color,
                         );
                     }
-                    if let Some(thumb) = self.model_thumbnails.get(item) {
-                        blit_thumbnail(
-                            &mut img.as_mut(),
-                            thumb,
-                            cx0 + 2,
-                            cy0 + 2,
-                            cx1 - 2,
-                            cy1 - 2,
-                        );
+                    if self.model_thumbnails.contains_key(item) {
+                        img.commands.push(OverlayCommand::Thumbnail { name: item.clone(), rect: [(cx0 + 2) as f32, (cy0 + 2) as f32, ((cx1 - 2) - (cx0 + 2)) as f32, ((cy1 - 2) - (cy0 + 2)) as f32], clip: img.full_clip() });
                         if is_busy_prompt {
                             let badge_r = ((cx1 - cx0).min(cy1 - cy0) / 8).clamp(10, 22);
                             let bx = cx0 + badge_r + 8;
@@ -1906,8 +1966,7 @@ impl CodeOverlay {
                         );
                         draw_cell_stem_label(
                             &mut img.as_mut(),
-                            &mut self.panel_text_draws,
-                            view_size,
+                                    view_size,
                             font[0].units_per_em() as u32,
                             item,
                             cx0,
@@ -1940,8 +1999,7 @@ impl CodeOverlay {
                         }
                         draw_cell_stem_label(
                             &mut img.as_mut(),
-                            &mut self.panel_text_draws,
-                            view_size,
+                                    view_size,
                             font[0].units_per_em() as u32,
                             item,
                             cx0,
@@ -1952,8 +2010,7 @@ impl CodeOverlay {
                         // Pending / uncached thumbnail: still show the model name.
                         draw_cell_stem_label(
                             &mut img.as_mut(),
-                            &mut self.panel_text_draws,
-                            view_size,
+                                    view_size,
                             font[0].units_per_em() as u32,
                             item,
                             cx0,
@@ -1976,7 +2033,7 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
-                self.panel_text_draws.push(QueuedText {
+                img.commands.push(OverlayCommand::Text(QueuedText {
                     text: self.log_text.clone(),
                     style: self.log_style.clone(),
                     color: text::default_color(),
@@ -1988,7 +2045,7 @@ impl CodeOverlay {
                         view_size.x as f32,
                         view_size.y as f32,
                     ],
-                });
+                }));
                 if self.log_has_error {
                     let btn_h = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
                     let btn_w = btn_h * 2;
@@ -2141,14 +2198,14 @@ impl CodeOverlay {
                         let label_w = stem.chars().count() as i32 * (label_px as i32 * 3 / 5);
                         let label_x = ((tx0 + tx1 - label_w) / 2).max(tx0 + 12);
                         let label_y = ty1 - label_px as i32 - 24;
-                        self.panel_text_draws.push(QueuedText {
+                        img.commands.push(OverlayCommand::Text(QueuedText {
                             text: stem.to_string(),
                             style: Vec::new(),
                             color: text::default_color(),
                             scale: label_scale,
                             offset_px: [label_x as f32, label_y as f32],
                             clip_rect: [tx0 as f32, ty0 as f32, tx1 as f32, ty1 as f32],
-                        });
+                        }));
 
                         // AI retry pill integrated right below the failed preview tile.
                         let pill_h = (thumb_size / 4).clamp(76, 108);
@@ -2232,15 +2289,8 @@ impl CodeOverlay {
                             corner,
                             placeholder_color_for_name(loading_name),
                         );
-                        if let Some(thumb) = self.model_thumbnails.get(loading_name) {
-                            blit_thumbnail(
-                                &mut img.as_mut(),
-                                thumb,
-                                tx0 + 8,
-                                ty0 + 8,
-                                tx1 - 8,
-                                ty1 - 8,
-                            );
+                        if self.model_thumbnails.contains_key(loading_name) {
+                            img.commands.push(OverlayCommand::Thumbnail { name: loading_name.to_string(), rect: [(tx0 + 8) as f32, (ty0 + 8) as f32, ((tx1 - 8) - (tx0 + 8)) as f32, ((ty1 - 8) - (ty0 + 8)) as f32], clip: img.full_clip() });
                         } else {
                             let mid_x = (tx0 + tx1) / 2;
                             let mid_y = (ty0 + ty1) / 2;
@@ -2387,7 +2437,7 @@ impl CodeOverlay {
                     self.cached_wrap_scale_num = scale.num;
                 }
 
-                self.panel_text_draws.push(QueuedText {
+                img.commands.push(OverlayCommand::Text(QueuedText {
                     text: self.wrapped_source.clone(),
                     style: self.wrapped_style.clone(),
                     color: text::default_color(),
@@ -2399,7 +2449,7 @@ impl CodeOverlay {
                         view_size.x as f32,
                         view_size.y as f32,
                     ],
-                });
+                }));
 
                 // Draw red wavy squiggles under error spans in visible lines.
                 let squiggle_color = rgba8 {
@@ -2468,7 +2518,7 @@ impl CodeOverlay {
                             style: FontStyle::Normal,
                         },
                     }];
-                    self.panel_text_draws.push(QueuedText {
+                    img.commands.push(OverlayCommand::Text(QueuedText {
                         text: label.to_string(),
                         style: title_style,
                         color: text::default_color(),
@@ -2478,7 +2528,7 @@ impl CodeOverlay {
                             (pill_y0 + (header_h - line_height_px) / 2) as f32,
                         ],
                         clip_rect: [pill_x0 as f32, pill_y0 as f32, pill_x1 as f32, pill_y1 as f32],
-                    });
+                    }));
                 }
             }
         }
@@ -2489,7 +2539,6 @@ impl CodeOverlay {
             self.mic_rect = [0, 0, 0, 0];
             self.camera_rect = [0, 0, 0, 0];
             self.status_rect = [0, 0, 0, 0];
-            premultiply_alpha(&mut img.as_mut());
             self.cached_size = view_size;
             self.cached_scroll_y = scroll_y;
             self.cached_status = status.to_string();
@@ -2497,7 +2546,7 @@ impl CodeOverlay {
             self.cached_has_key = has_key;
             self.cached_prompt_focused = prompt_focused;
             self.cached_ime_height_px = ime_height_px;
-            self.cached_image = Some(img);
+            self.panel_commands = img.commands;
             return;
         }
 
@@ -2627,24 +2676,24 @@ impl CodeOverlay {
                 let max_lines = (((py1 - py0) - inner_pad * 2) / line_height_px.max(1)).max(1) as usize;
                 let start = wrapped.len().saturating_sub(max_lines);
                 let visible = wrapped[start..].join("\n");
-                self.panel_text_draws.push(QueuedText {
+                img.commands.push(OverlayCommand::Text(QueuedText {
                     text: visible,
                     style: Vec::new(),
                     color: text::default_color(),
                     scale,
                     offset_px: [(px0 + inner_pad) as f32, (py0 + inner_pad) as f32],
                     clip_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
-                });
+                }));
             } else {
                 let pill_scale_f = scale.num as f32 / scale.div.max(1) as f32;
-                self.panel_text_draws.push(QueuedText {
+                img.commands.push(OverlayCommand::Text(QueuedText {
                     text: display_text,
                     style: Vec::new(),
                     color: text::default_color(),
                     scale,
                     offset_px: [(px0 + 36) as f32, pill_text_y as f32 * pill_scale_f],
                     clip_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
-                });
+                }));
             }
 
             // Circular Material camera button to the left of the mic button.
@@ -2777,7 +2826,6 @@ impl CodeOverlay {
             let max_sx1 = view_size.x as i32 - 28;
             self.status_rect = draw_status_pill(
                 &mut img.as_mut(),
-                &mut self.panel_text_draws,
                 view_size,
                 scale,
                 line_height_px,
@@ -2800,13 +2848,13 @@ impl CodeOverlay {
             code_clip_bottom = code_clip_bottom.min((self.status_rect[1] - 12) as f32);
         }
         if code_clip_bottom < view_size.y as f32
-            && let Some(code_item) = self.panel_text_draws.first_mut()
-            && code_item.clip_rect[3] >= view_size.y as f32
+            && let Some(OverlayCommand::Text(code_item)) = img.commands.iter_mut().find(|c| {
+                matches!(c, OverlayCommand::Text(item) if item.clip_rect[3] >= view_size.y as f32)
+            })
         {
             code_item.clip_rect[3] = code_clip_bottom.max(code_item.clip_rect[1]);
         }
 
-        premultiply_alpha(&mut img.as_mut());
         self.cached_size = view_size;
         self.cached_scroll_y = scroll_y;
         self.cached_status = status.to_string();
@@ -2814,7 +2862,7 @@ impl CodeOverlay {
         self.cached_has_key = has_key;
         self.cached_prompt_focused = prompt_focused;
         self.cached_ime_height_px = ime_height_px;
-        self.cached_image = Some(img);
+        self.panel_commands = img.commands;
     }
 }
 
@@ -2822,8 +2870,7 @@ impl CodeOverlay {
 /// HTTP 429 rate-limit errors, or a compact status pill for other diagnostic messages.
 #[allow(clippy::too_many_arguments)]
 fn draw_status_pill(
-    target: &mut Image<&mut [rgba8]>,
-    text_draws: &mut Vec<QueuedText>,
+    target: &mut OverlaySurface,
     _view_size: size,
     scale: Ratio,
     line_height_px: i32,
@@ -2957,18 +3004,18 @@ fn draw_status_pill(
             a: 235,
         },
     );
-    text_draws.push(QueuedText {
+    target.commands.push(OverlayCommand::Text(QueuedText {
         text: status.to_string(),
         style: Vec::new(),
         color: text::default_color(),
         scale,
         offset_px: [(x0 + 20) as f32, (y0 + (status_h - line_height_px) / 2) as f32],
         clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
-    });
+    }));
     [x0, y0, x1, y1]
 }
 
-fn draw_hourglass_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+fn draw_hourglass_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
     let thick = (r / 5).max(2);
     let half_w = (r * 3) / 4;
     // Top & bottom caps
@@ -2993,7 +3040,7 @@ fn draw_hourglass_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i3
     }
 }
 
-fn draw_warning_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+fn draw_warning_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
     let thick = (r / 4).max(2);
     let top_y = cy - r;
     let bot_y = cy + r;
@@ -3033,7 +3080,7 @@ fn draw_warning_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32,
     );
 }
 
-fn draw_arrow_right_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+fn draw_arrow_right_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
     let thick = (r / 4).max(2);
     let half_t = (thick / 2).max(1);
     fill_rounded_rect(target, cx - r, cy - half_t, cx + r, cy + half_t, half_t, color);
@@ -3045,7 +3092,7 @@ fn draw_arrow_right_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: 
     }
 }
 
-fn draw_key_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+fn draw_key_icon_raw(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
     let thick = (r / 4).max(2);
     let ring_r = (r * 5) / 10;
     let ring_cx = cx - r / 2;
@@ -3074,34 +3121,28 @@ fn draw_key_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, col
     let shaft_x0 = ring_cx + ring_r - 1;
     let shaft_x1 = cx + r;
     let half_t = (thick / 2).max(1);
-    fill_rounded_rect(target, shaft_x0, cy - half_t, shaft_x1, cy + half_t, half_t, color);
+    let sprite_rect = |img: &mut Image<&mut [rgba8]>, x0: i32, y0: i32, x1: i32, y1: i32| {
+        let w = img.size.x as i32;
+        let h = img.size.y as i32;
+        for y in y0.clamp(0, h)..y1.clamp(0, h) {
+            let row = y as usize * img.stride as usize;
+            for x in x0.clamp(0, w)..x1.clamp(0, w) {
+                img.data[row + x as usize] = color;
+            }
+        }
+    };
+    sprite_rect(target, shaft_x0, cy - half_t, shaft_x1, cy + half_t);
     // Two little teeth pointing down
     let tooth_w = thick.max(2);
     let tooth_h = (r * 2) / 5;
-    fill_rect(target, shaft_x1 - tooth_w, cy, shaft_x1, cy + tooth_h, color);
-    fill_rect(
+    sprite_rect(target, shaft_x1 - tooth_w, cy, shaft_x1, cy + tooth_h);
+    sprite_rect(
         target,
         shaft_x1 - tooth_w * 3,
         cy,
         shaft_x1 - tooth_w * 2,
         cy + (tooth_h * 3) / 4,
-        color,
     );
-}
-
-fn premultiply_alpha(target: &mut Image<&mut [rgba8]>) {
-    for pixel in target.data.iter_mut() {
-        let alpha = pixel.a as u16;
-        if alpha == 0 {
-            pixel.r = 0;
-            pixel.g = 0;
-            pixel.b = 0;
-        } else if alpha < 255 {
-            pixel.r = ((pixel.r as u16 * alpha + 127) / 255) as u8;
-            pixel.g = ((pixel.g as u16 * alpha + 127) / 255) as u8;
-            pixel.b = ((pixel.b as u16 * alpha + 127) / 255) as u8;
-        }
-    }
 }
 
 fn compute_grid_layout(count: usize, width: i32, height: i32) -> (usize, usize) {
@@ -3134,134 +3175,8 @@ fn placeholder_color_for_name(name: &str) -> rgba8 {
     rgba8 { r, g, b, a: 235 }
 }
 
-fn blit_thumbnail(
-    target: &mut Image<&mut [rgba8]>,
-    thumb: &ModelThumbnail,
-    dst_x0: i32,
-    dst_y0: i32,
-    dst_x1: i32,
-    dst_y1: i32,
-) {
-    if thumb.width == 0 || thumb.height == 0 {
-        return;
-    }
-    let dst_w = (dst_x1 - dst_x0).max(1) as f32;
-    let dst_h = (dst_y1 - dst_y0).max(1) as f32;
-    let img_w = target.size.x as i32;
-    let img_h = target.size.y as i32;
-    let src_w = thumb.width as usize;
-    let src_h = thumb.height as usize;
-
-    // Fit thumbnail inside destination cell while preserving aspect ratio.
-    // Use bilinear filtering when magnifying (scale > 1.0) for crisp enlarged
-    // previews, and fast nearest sampling when minifying small grid cells.
-    let scale = (dst_w / src_w as f32).min(dst_h / src_h as f32);
-    let draw_w = (src_w as f32 * scale).round() as i32;
-    let draw_h = (src_h as f32 * scale).round() as i32;
-    let ox = dst_x0 + ((dst_x1 - dst_x0) - draw_w) / 2;
-    let oy = dst_y0 + ((dst_y1 - dst_y0) - draw_h) / 2;
-    let inv_scale = 1.0 / scale.max(0.0001);
-
-    if scale <= 1.05 {
-        for dy in 0..draw_h {
-            let py = oy + dy;
-            if py < 0 || py >= img_h {
-                continue;
-            }
-            let sy = ((dy as usize * src_h) / draw_h.max(1) as usize).min(src_h - 1);
-            for dx in 0..draw_w {
-                let px = ox + dx;
-                if px < 0 || px >= img_w {
-                    continue;
-                }
-                let sx = ((dx as usize * src_w) / draw_w.max(1) as usize).min(src_w - 1);
-                let offset = (sy * src_w + sx) * 4;
-                if offset + 3 >= thumb.rgba.len() {
-                    continue;
-                }
-                let a = thumb.rgba[offset + 3];
-                if a == 0 {
-                    continue;
-                }
-                target[xy {
-                    x: px as u32,
-                    y: py as u32,
-                }] = rgba8 {
-                    r: thumb.rgba[offset],
-                    g: thumb.rgba[offset + 1],
-                    b: thumb.rgba[offset + 2],
-                    a,
-                };
-            }
-        }
-        return;
-    }
-
-    let sample_rgba = |sx: usize, sy: usize| -> [f32; 4] {
-        let offset = (sy * src_w + sx) * 4;
-        if offset + 3 >= thumb.rgba.len() {
-            return [0.0; 4];
-        }
-        [
-            thumb.rgba[offset] as f32,
-            thumb.rgba[offset + 1] as f32,
-            thumb.rgba[offset + 2] as f32,
-            thumb.rgba[offset + 3] as f32,
-        ]
-    };
-
-    for dy in 0..draw_h {
-        let py = oy + dy;
-        if py < 0 || py >= img_h {
-            continue;
-        }
-        let fy = ((dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let ty = fy - y0 as f32;
-        for dx in 0..draw_w {
-            let px = ox + dx;
-            if px < 0 || px >= img_w {
-                continue;
-            }
-            let fx = ((dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let tx = fx - x0 as f32;
-
-            let c00 = sample_rgba(x0, y0);
-            let c10 = sample_rgba(x1, y0);
-            let c01 = sample_rgba(x0, y1);
-            let c11 = sample_rgba(x1, y1);
-
-            let w00 = (1.0 - tx) * (1.0 - ty);
-            let w10 = tx * (1.0 - ty);
-            let w01 = (1.0 - tx) * ty;
-            let w11 = tx * ty;
-
-            let a = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
-            if a < 1.0 {
-                continue;
-            }
-            let r = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
-            let g = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
-            let b = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
-            target[xy {
-                x: px as u32,
-                y: py as u32,
-            }] = rgba8 {
-                r: r.clamp(0.0, 255.0) as u8,
-                g: g.clamp(0.0, 255.0) as u8,
-                b: b.clamp(0.0, 255.0) as u8,
-                a: a.clamp(0.0, 255.0) as u8,
-            };
-        }
-    }
-}
-
 fn draw_code_toggle_button(
-    target: &mut Image<&mut [rgba8]>,
-    text_draws: &mut Vec<QueuedText>,
+    target: &mut OverlaySurface,
     _view_size: size,
     x0: i32,
     y0: i32,
@@ -3310,19 +3225,18 @@ fn draw_code_toggle_button(
     let approx_w = (label_px as i32 * 6) / 10;
     let label_x = (x0 + x1 - approx_w * 2) / 2;
     let label_y = y0 + (y1 - y0 - label_px as i32) / 2;
-    text_draws.push(QueuedText {
+    target.commands.push(OverlayCommand::Text(QueuedText {
         text: label.to_string(),
         style: Vec::new(),
         color: text::default_color(),
         scale: label_scale,
         offset_px: [label_x as f32, label_y as f32],
         clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
-    });
+    }));
 }
 
 fn draw_language_button(
-    target: &mut Image<&mut [rgba8]>,
-    text_draws: &mut Vec<QueuedText>,
+    target: &mut OverlaySurface,
     _view_size: size,
     x0: i32,
     y0: i32,
@@ -3401,19 +3315,18 @@ fn draw_language_button(
     let approx_w = (label_px as i32 * 6) / 10;
     let label_x = (x0 + x1 - approx_w * 2) / 2;
     let label_y = y0 + (y1 - y0) / 5;
-    text_draws.push(QueuedText {
+    target.commands.push(OverlayCommand::Text(QueuedText {
         text: language.code().to_string(),
         style: Vec::new(),
         color: text::default_color(),
         scale: label_scale,
         offset_px: [label_x as f32, label_y as f32],
         clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
-    });
+    }));
 }
 
 fn draw_cell_stem_label(
-    _img: &mut Image<&mut [rgba8]>,
-    text_draws: &mut Vec<QueuedText>,
+    target: &mut OverlaySurface,
     _view_size: size,
     units_per_em: u32,
     item: &str,
@@ -3434,40 +3347,26 @@ fn draw_cell_stem_label(
     let label_w = display_label.chars().count() as i32 * approx_w;
     let label_x = ((cx0 + cx1 - label_w) / 2).max(cx0 + 6);
     let label_y = cy1 - label_px as i32 - 14;
-    text_draws.push(QueuedText {
+    target.commands.push(OverlayCommand::Text(QueuedText {
         text: display_label,
         style: Vec::new(),
         color: text::default_color(),
         scale: label_scale,
         offset_px: [label_x as f32, label_y as f32],
         clip_rect: [cx0 as f32, (cy1 - label_px as i32 - 32) as f32, cx1 as f32, cy1 as f32],
-    });
+    }));
 }
 
-fn draw_cross_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, radius: i32) {
-    let thick = (radius / 4).max(2);
+fn draw_cross_icon(target: &mut OverlaySurface, cx: i32, cy: i32, radius: i32) {
+    let half_thick = (radius / 4).max(2) as f32;
     let color = rgba8 {
         r: 248,
         g: 175,
         b: 175,
         a: 255,
     };
-    let img_w = target.size.x as i32;
-    let img_h = target.size.y as i32;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            if (dx - dy).abs() <= thick || (dx + dy).abs() <= thick {
-                let px = cx + dx;
-                let py = cy + dy;
-                if px >= 0 && px < img_w && py >= 0 && py < img_h {
-                    target[xy {
-                        x: px as u32,
-                        y: py as u32,
-                    }] = color;
-                }
-            }
-        }
-    }
+    draw_line(target, cx - radius, cy - radius, cx + radius, cy + radius, half_thick, color);
+    draw_line(target, cx - radius, cy + radius, cx + radius, cy - radius, half_thick, color);
 }
 
 fn build_assembly_color_map(roots: &HashSet<String>) -> HashMap<String, rgba8> {
@@ -3492,7 +3391,7 @@ fn build_assembly_color_map(roots: &HashSet<String>) -> HashMap<String, rgba8> {
 }
 
 /// Draws a flat-topped 6-tooth mechanical gear/cog (distinct from a spiky sun icon).
-fn draw_cog_icon(
+fn draw_cog_icon_raw(
     target: &mut Image<&mut [rgba8]>,
     cx: i32,
     cy: i32,
@@ -3547,7 +3446,7 @@ fn draw_cog_icon(
 
 /// Draws a distinct solid isometric cube badge to mark top-level assembly/root models.
 fn draw_assembly_icon(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     cx: i32,
     cy: i32,
     r: i32,
@@ -3582,7 +3481,7 @@ fn draw_assembly_icon(
 }
 
 fn draw_parts_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -3642,7 +3541,7 @@ fn draw_parts_button(
 }
 
 fn draw_upload_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -3785,7 +3684,7 @@ fn draw_upload_button(
 }
 
 fn draw_line(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -3793,47 +3692,20 @@ fn draw_line(
     half_thick: f32,
     color: rgba8,
 ) {
-    let w = target.size.x as i32;
-    let h = target.size.y as i32;
-    let stride = target.stride as usize;
-    let pad = half_thick.ceil() as i32 + 1;
-    let min_x = x0.min(x1).saturating_sub(pad).clamp(0, w);
-    let max_x = (x0.max(x1) + pad).clamp(0, w);
-    let min_y = y0.min(y1).saturating_sub(pad).clamp(0, h);
-    let max_y = (y0.max(y1) + pad).clamp(0, h);
-    let dx = (x1 - x0) as f32;
-    let dy = (y1 - y0) as f32;
-    let len_sq = (dx * dx + dy * dy).max(1.0);
-    for y in min_y..max_y {
-        let row = y as usize * stride;
-        let py = y as f32;
-        for x in min_x..max_x {
-            let px = x as f32;
-            let t = (((px - x0 as f32) * dx + (py - y0 as f32) * dy) / len_sq).clamp(0.0, 1.0);
-            let dist = ((px - (x0 as f32 + t * dx)).powi(2)
-                + (py - (y0 as f32 + t * dy)).powi(2))
-            .sqrt();
-            let cov = (half_thick + 0.5 - dist).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
-            }
-            let alpha = (color.a as f32 / 255.0) * cov;
-            let inv = 1.0 - alpha;
-            let dst = &mut target.data[row + x as usize];
-            let dst_a = dst.a as f32 / 255.0;
-            let out_a = alpha + dst_a * inv;
-            if out_a > 0.0 {
-                dst.r = ((color.r as f32 * alpha + dst.r as f32 * dst_a * inv) / out_a) as u8;
-                dst.g = ((color.g as f32 * alpha + dst.g as f32 * dst_a * inv) / out_a) as u8;
-                dst.b = ((color.b as f32 * alpha + dst.b as f32 * dst_a * inv) / out_a) as u8;
-                dst.a = (out_a * 255.0) as u8;
-            }
-        }
+    if half_thick <= 0.0 || color.a == 0 {
+        return;
     }
+    target.commands.push(OverlayCommand::Line {
+        start: [x0 as f32, y0 as f32],
+        end: [x1 as f32, y1 as f32],
+        thickness: half_thick * 2.0,
+        color: rgba8_to_linear(color),
+        clip: target.full_clip(),
+    });
 }
 
 fn draw_wireframe_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -3921,7 +3793,7 @@ fn draw_wireframe_button(
 }
 
 fn draw_view_mode_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -3963,85 +3835,32 @@ fn draw_view_mode_button(
     let cx = (x0 + x1) / 2;
     let cy = (y0 + y1) / 2;
     let sphere_r = (radius / 2).max(16);
-    let img_w = target.size.x as i32;
-    let img_h = target.size.y as i32;
-    let stride = target.stride as usize;
-    let r_f = sphere_r as f32;
-
-    for y in (cy - sphere_r - 1).clamp(0, img_h)..(cy + sphere_r + 2).clamp(0, img_h) {
-        let dy = (y - cy) as f32 / r_f;
-        let row = y as usize * stride;
-        for x in (cx - sphere_r - 1).clamp(0, img_w)..(cx + sphere_r + 2).clamp(0, img_w) {
-            let dx = (x - cx) as f32 / r_f;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq > 1.0 {
-                continue;
-            }
-            let dz = (1.0 - dist_sq).sqrt();
-            let color = match mode {
-                RenderMode::Lit => {
-                    let diffuse = ((-0.45 * dx) + (-0.55 * dy) + (0.7 * dz)).clamp(0.15, 1.0);
-                    let spec = ((-0.35 * dx) + (-0.45 * dy) + (0.82 * dz)).max(0.0).powf(16.0);
-                    let r = (diffuse * 195.0 + spec * 60.0).clamp(0.0, 255.0) as u8;
-                    let g = (diffuse * 215.0 + spec * 40.0).clamp(0.0, 255.0) as u8;
-                    let b = (diffuse * 245.0 + spec * 10.0).clamp(0.0, 255.0) as u8;
-                    rgba8 { r, g, b, a: 255 }
-                }
-                RenderMode::Clay => {
-                    let diffuse = ((-0.45 * dx) + (-0.55 * dy) + (0.7 * dz)).clamp(0.28, 1.0);
-                    let shade = (diffuse * 215.0) as u8;
-                    rgba8 {
-                        r: shade,
-                        g: shade,
-                        b: shade.saturating_sub(8),
-                        a: 255,
-                    }
-                }
-                RenderMode::Albedo => rgba8 {
-                    r: 86,
-                    g: 196,
-                    b: 146,
-                    a: 255,
-                },
-                RenderMode::Normals => rgba8 {
-                    r: ((dx * 0.5 + 0.5) * 255.0) as u8,
-                    g: ((-dy * 0.5 + 0.5) * 255.0) as u8,
-                    b: ((dz * 0.5 + 0.5) * 255.0) as u8,
-                    a: 255,
-                },
-                RenderMode::UvGrid => {
-                    let gx = ((dx + 1.0) * 3.0).floor() as i32;
-                    let gy = ((dy + 1.0) * 3.0).floor() as i32;
-                    if (gx + gy) % 2 == 0 {
-                        rgba8 {
-                            r: 235,
-                            g: 242,
-                            b: 250,
-                            a: 255,
-                        }
-                    } else {
-                        rgba8 {
-                            r: 56,
-                            g: 86,
-                            b: 132,
-                            a: 255,
-                        }
-                    }
-                }
-                _ => rgba8 {
-                    r: 210,
-                    g: 220,
-                    b: 235,
-                    a: 255,
-                },
-            };
-            target.data[row + x as usize] = color;
-        }
-    }
+    let pad = sphere_r + 2;
+    let mode_id = match mode {
+        RenderMode::Lit => 0,
+        RenderMode::Clay => 1,
+        RenderMode::Albedo => 2,
+        RenderMode::Normals => 3,
+        RenderMode::UvGrid => 4,
+        _ => 5,
+    };
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::ViewModeSphere {
+            radius: sphere_r,
+            mode: mode_id,
+        },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
 }
 
 fn draw_models_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     mx0: i32,
     my0: i32,
     mx1: i32,
@@ -4110,7 +3929,7 @@ fn draw_models_button(
 }
 
 fn draw_bug_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     bx0: i32,
     by0: i32,
     bx1: i32,
@@ -4205,7 +4024,7 @@ fn draw_bug_button(
 }
 
 fn draw_camera_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     cx0: i32,
     button_y0: i32,
     cx1: i32,
@@ -4297,7 +4116,7 @@ fn draw_camera_button(
 }
 
 fn draw_mic_button(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     mx0: i32,
     button_y0: i32,
     mx1: i32,
@@ -4343,7 +4162,7 @@ fn draw_mic_button(
     );
 }
 
-fn draw_squiggle(target: &mut Image<&mut [rgba8]>, x0: i32, x1: i32, y_base: i32, color: rgba8) {
+fn draw_squiggle(target: &mut OverlaySurface, x0: i32, x1: i32, y_base: i32, color: rgba8) {
     let wave_step = 6i32;
     let mut x = x0;
     let mut up = false;
@@ -4505,7 +4324,7 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
-fn draw_celebration_particles(target: &mut Image<&mut [rgba8]>, view_size: size, progress: f32) {
+fn draw_celebration_particles(target: &mut OverlaySurface, view_size: size, progress: f32) {
     let t = progress.clamp(0.0, 1.0);
     let fade = (1.0 - t * t).clamp(0.0, 1.0);
     let alpha = (fade * 255.0).round() as u8;
@@ -4561,24 +4380,20 @@ fn draw_celebration_particles(target: &mut Image<&mut [rgba8]>, view_size: size,
     }
 }
 
-fn fill_rect(target: &mut Image<&mut [rgba8]>, x0: i32, y0: i32, x1: i32, y1: i32, color: rgba8) {
-    let w = target.size.x as i32;
-    let h = target.size.y as i32;
-    let x0 = x0.clamp(0, w) as usize;
-    let x1 = x1.clamp(0, w) as usize;
-    let y0 = y0.clamp(0, h) as usize;
-    let y1 = y1.clamp(0, h) as usize;
-    let stride = target.stride as usize;
-    for y in y0..y1 {
-        let row = y * stride;
-        for x in x0..x1 {
-            target.data[row + x] = color;
-        }
+fn fill_rect(target: &mut OverlaySurface, x0: i32, y0: i32, x1: i32, y1: i32, color: rgba8) {
+    if x1 <= x0 || y1 <= y0 || color.a == 0 {
+        return;
     }
+    target.commands.push(OverlayCommand::RoundedRect {
+        rect: [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32],
+        radius: 0.0,
+        color: rgba8_to_linear(color),
+        clip: target.full_clip(),
+    });
 }
 
 /// Renders a crisp anti-aliased Material-style microphone icon using a 24x24 unit grid.
-fn draw_mic_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
+fn draw_mic_icon_raw(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
     let fg = [255.0f32, 255.0, 255.0];
     let s = (r as f32) * 0.055; // maps 24x24 Material icon box nicely inside button
     let w = target.size.x as i32;
@@ -4673,7 +4488,7 @@ fn four_point_star_sdf(px: f32, py: f32, outer_radius: f32, inner_ratio: f32) ->
 }
 
 /// Renders a crisp anti-aliased cluster of three 4-point sparkles using a 24x24 unit grid.
-fn draw_sparkles_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
+fn draw_sparkles_icon_raw(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32) {
     let fg = [255.0f32, 255.0, 255.0];
     let s = (r as f32) * 0.068;
     let w = target.size.x as i32;
@@ -4719,7 +4534,7 @@ fn draw_sparkles_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32
 }
 
 fn fill_rounded_rect(
-    target: &mut Image<&mut [rgba8]>,
+    target: &mut OverlaySurface,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -4727,48 +4542,320 @@ fn fill_rounded_rect(
     radius: i32,
     color: rgba8,
 ) {
-    let w = target.size.x as i32;
-    let h = target.size.y as i32;
-    let r = radius.min((x1 - x0) / 2).min((y1 - y0) / 2).max(0);
-    let r_f = r as f32;
-    let stride = target.stride as usize;
-    let cy0 = y0.clamp(0, h);
-    let cy1 = y1.clamp(0, h);
-    let cx0 = x0.clamp(0, w);
-    let cx1 = x1.clamp(0, w);
-    for y in cy0..cy1 {
-        let dy = if y < y0 + r {
-            (y0 + r - y) as f32
-        } else if y >= y1 - r {
-            (y - (y1 - r - 1)) as f32
-        } else {
-            0.0
-        };
-        let row = (y as usize) * stride;
-        for x in cx0..cx1 {
-            let dx = if x < x0 + r {
-                (x0 + r - x) as f32
-            } else if x >= x1 - r {
-                (x - (x1 - r - 1)) as f32
-            } else {
-                0.0
-            };
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (r_f - dist + 0.5).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
+    if x1 <= x0 || y1 <= y0 || color.a == 0 {
+        return;
+    }
+    target.commands.push(OverlayCommand::RoundedRect {
+        rect: [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32],
+        radius: radius.max(0) as f32,
+        color: rgba8_to_linear(color),
+        clip: target.full_clip(),
+    });
+}
+
+fn draw_key_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let pad = r + 4;
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::Key {
+            radius: r,
+            color: [color.r, color.g, color.b, color.a],
+        },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
+}
+
+fn draw_cog_icon(target: &mut OverlaySurface, cx: i32, cy: i32, outer_r: f32, color: rgba8) {
+    let pad = outer_r.ceil() as i32 + 4;
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::Cog {
+            radius_bits: outer_r.to_bits(),
+            color: [color.r, color.g, color.b, color.a],
+        },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
+}
+
+fn draw_mic_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32) {
+    let pad = r + 4;
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::Mic { radius: r },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
+}
+
+fn draw_sparkles_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32) {
+    let pad = r + 4;
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::Sparkles { radius: r },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
+}
+
+fn rasterize_icon_sprite(key: SpriteKey) -> Image<Box<[rgba8]>> {
+    let transparent = rgba8 {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+    match key {
+        SpriteKey::Key { radius, color } => {
+            let pad = radius + 4;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            draw_key_icon_raw(
+                &mut img.as_mut(),
+                pad,
+                pad,
+                radius,
+                rgba8 {
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                    a: color[3],
+                },
+            );
+            img
+        }
+        SpriteKey::Cog { radius_bits, color } => {
+            let outer_r = f32::from_bits(radius_bits);
+            let pad = outer_r.ceil() as i32 + 4;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            draw_cog_icon_raw(
+                &mut img.as_mut(),
+                pad,
+                pad,
+                outer_r,
+                rgba8 {
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                    a: color[3],
+                },
+            );
+            img
+        }
+        SpriteKey::Mic { radius } => {
+            let pad = radius + 4;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            draw_mic_icon_raw(&mut img.as_mut(), pad, pad, radius);
+            img
+        }
+        SpriteKey::Sparkles { radius } => {
+            let pad = radius + 4;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            draw_sparkles_icon_raw(&mut img.as_mut(), pad, pad, radius);
+            img
+        }
+        SpriteKey::ViewModeSphere { radius, mode } => {
+            let pad = radius + 2;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            let r_f = radius as f32;
+            for y in 0..dim as i32 {
+                let dy = (y - pad) as f32 / r_f;
+                for x in 0..dim as i32 {
+                    let dx = (x - pad) as f32 / r_f;
+                    let dist_sq = dx * dx + dy * dy;
+                    if dist_sq > 1.0 {
+                        continue;
+                    }
+                    let dz = (1.0 - dist_sq).sqrt();
+                    let color = match mode {
+                        0 => {
+                            let diffuse = ((-0.45 * dx) + (-0.55 * dy) + (0.7 * dz)).clamp(0.15, 1.0);
+                            let spec = ((-0.35 * dx) + (-0.45 * dy) + (0.82 * dz)).max(0.0).powf(16.0);
+                            rgba8 {
+                                r: (diffuse * 195.0 + spec * 60.0).clamp(0.0, 255.0) as u8,
+                                g: (diffuse * 215.0 + spec * 40.0).clamp(0.0, 255.0) as u8,
+                                b: (diffuse * 245.0 + spec * 10.0).clamp(0.0, 255.0) as u8,
+                                a: 255,
+                            }
+                        }
+                        1 => {
+                            let diffuse = ((-0.45 * dx) + (-0.55 * dy) + (0.7 * dz)).clamp(0.28, 1.0);
+                            let shade = (diffuse * 215.0) as u8;
+                            rgba8 {
+                                r: shade,
+                                g: shade,
+                                b: shade.saturating_sub(8),
+                                a: 255,
+                            }
+                        }
+                        2 => rgba8 {
+                            r: 86,
+                            g: 196,
+                            b: 146,
+                            a: 255,
+                        },
+                        3 => rgba8 {
+                            r: ((dx * 0.5 + 0.5) * 255.0) as u8,
+                            g: ((-dy * 0.5 + 0.5) * 255.0) as u8,
+                            b: ((dz * 0.5 + 0.5) * 255.0) as u8,
+                            a: 255,
+                        },
+                        4 => {
+                            let gx = ((dx + 1.0) * 3.0).floor() as i32;
+                            let gy = ((dy + 1.0) * 3.0).floor() as i32;
+                            if (gx + gy) % 2 == 0 {
+                                rgba8 {
+                                    r: 235,
+                                    g: 242,
+                                    b: 250,
+                                    a: 255,
+                                }
+                            } else {
+                                rgba8 {
+                                    r: 56,
+                                    g: 86,
+                                    b: 132,
+                                    a: 255,
+                                }
+                            }
+                        }
+                        _ => rgba8 {
+                            r: 210,
+                            g: 220,
+                            b: 235,
+                            a: 255,
+                        },
+                    };
+                    img.data[(y as u32 * img.stride + x as u32) as usize] = color;
+                }
             }
-            let src_a = (color.a as f32 / 255.0) * cov;
-            let inv = 1.0 - src_a;
-            let dst = &mut target.data[row + x as usize];
-            let dst_a = dst.a as f32 / 255.0;
-            let out_a = src_a + dst_a * inv;
-            if out_a > 0.0 {
-                dst.r = ((color.r as f32 * src_a + dst.r as f32 * dst_a * inv) / out_a) as u8;
-                dst.g = ((color.g as f32 * src_a + dst.g as f32 * dst_a * inv) / out_a) as u8;
-                dst.b = ((color.b as f32 * src_a + dst.b as f32 * dst_a * inv) / out_a) as u8;
-                dst.a = (out_a * 255.0) as u8;
+            img
+        }
+    }
+}
+
+fn emit_overlay_commands(
+    context: &Context,
+    canvas: &mut Canvas,
+    commands: &[OverlayCommand],
+    thumbnail_slots: &HashMap<String, (u32, u32, u32)>,
+    sprite_slots: &HashMap<SpriteKey, u32>,
+    view_size: size,
+    offset_x: f32,
+) -> UiResult {
+    for cmd in commands {
+        match cmd {
+            OverlayCommand::RoundedRect {
+                rect,
+                radius,
+                color,
+                clip,
+            } => {
+                canvas.push_rounded_rect(
+                    [rect[0] + offset_x, rect[1], rect[2], rect[3]],
+                    *radius,
+                    *color,
+                    0.0,
+                    [0.0; 4],
+                    [clip[0] + offset_x, clip[1], clip[2] + offset_x, clip[3]],
+                );
+            }
+            OverlayCommand::Line {
+                start,
+                end,
+                thickness,
+                color,
+                clip,
+            } => {
+                canvas.push_line(
+                    [start[0] + offset_x, start[1]],
+                    [end[0] + offset_x, end[1]],
+                    *thickness,
+                    *color,
+                    [clip[0] + offset_x, clip[1], clip[2] + offset_x, clip[3]],
+                );
+            }
+            OverlayCommand::Thumbnail { name, rect, clip } => {
+                if let Some(&(slot, src_w, src_h)) = thumbnail_slots.get(name)
+                    && src_w > 0
+                    && src_h > 0
+                {
+                    let scale = (rect[2] / src_w as f32).min(rect[3] / src_h as f32);
+                    let draw_w = src_w as f32 * scale;
+                    let draw_h = src_h as f32 * scale;
+                    let draw_x = rect[0] + (rect[2] - draw_w) * 0.5 + offset_x;
+                    let draw_y = rect[1] + (rect[3] - draw_h) * 0.5;
+                    canvas.push_image(
+                        slot,
+                        [draw_x, draw_y, draw_w, draw_h],
+                        [0.0, 0.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, 1.0],
+                        [clip[0] + offset_x, clip[1], clip[2] + offset_x, clip[3]],
+                    );
+                }
+            }
+            OverlayCommand::Sprite { key, rect, clip } => {
+                if let Some(&slot) = sprite_slots.get(key) {
+                    canvas.push_image(
+                        slot,
+                        [rect[0] + offset_x, rect[1], rect[2], rect[3]],
+                        [0.0, 0.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0, 1.0],
+                        [clip[0] + offset_x, clip[1], clip[2] + offset_x, clip[3]],
+                    );
+                }
+            }
+            OverlayCommand::Text(item) => {
+                let view = View {
+                    font: text::default_font(),
+                    color: item.color,
+                    data: Borrowed {
+                        text: item.text.as_str(),
+                        style: &item.style,
+                    },
+                    size: None,
+                };
+                let scale_f = item.scale.num as f32 / item.scale.div.max(1) as f32;
+                let offset = xy {
+                    x: ((item.offset_px[0] + offset_x) / scale_f).round() as i32,
+                    y: (item.offset_px[1] / scale_f).round() as i32,
+                };
+                canvas.push_text(
+                    context,
+                    &view,
+                    view_size,
+                    item.scale,
+                    offset,
+                    [
+                        item.clip_rect[0] + offset_x,
+                        item.clip_rect[1],
+                        item.clip_rect[2] + offset_x,
+                        item.clip_rect[3],
+                    ],
+                )?;
             }
         }
     }
+    Ok(())
 }
