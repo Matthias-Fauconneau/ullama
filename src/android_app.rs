@@ -20,9 +20,7 @@ use crate::harness::{
 };
 use crate::{gemini, openrouter, relay_examples};
 
-const CUBE_GLTF: &[u8] = include_bytes!("examples/cube.gltf");
-const COMMON_ULAM: &str = include_str!("examples/common.ulam");
-const DNA_ULAM: &str = include_str!("examples/dna.ulam");
+const CUBE_GLTF: &[u8] = include_bytes!("../assets/cube.gltf");
 
 const NEW_MODEL_TEMPLATE: &str = r#"#!/usr/bin/env -S ulam common.ulam model.ulam
 // New procedural ulam model
@@ -357,28 +355,43 @@ enum BackgroundEvent {
     Error(String),
 }
 
-fn write_embedded_files(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+/// Bundled example source (embedded from the pinned `ulam` checkout by `build.rs`).
+fn bundled_example_source(name: &str) -> Option<&'static str> {
+    crate::bundled_examples::BUNDLED_EXAMPLES
+        .iter()
+        .find(|(bundled_name, _)| *bundled_name == name)
+        .map(|(_, source)| *source)
+}
+
+/// Prepares the data directory.
+///
+/// Unedited bundled files (`common.ulam`, examples) are never copied to disk: they are
+/// resolved from the embedded copy by `ExampleLibrary::load_source`, so they can never go
+/// stale. Only the placeholder viewer model and the initial working script (which the
+/// compiler reads from disk and the user edits) are created, and only when missing.
+fn prepare_data_directory(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let dir = app
         .internal_data_path()
         .ok_or("Android internal data path is unavailable")?;
     std::fs::create_dir_all(&dir)?;
+
+    // Migration: older builds copied `common.ulam` here, which shadowed the embedded
+    // (current) version with a stale one.
+    let _ = std::fs::remove_file(dir.join("common.ulam"));
 
     let cube_path = dir.join("cube.gltf");
     if !cube_path.exists() {
         std::fs::write(&cube_path, CUBE_GLTF)?;
     }
 
-    let common_path = dir.join("common.ulam");
-    if !common_path.exists() {
-        std::fs::write(&common_path, COMMON_ULAM)?;
+    let initial_script_path = dir.join("dna.ulam");
+    if !initial_script_path.exists()
+        && let Some(source) = bundled_example_source("dna.ulam")
+    {
+        std::fs::write(&initial_script_path, source)?;
     }
 
-    let dna_path = dir.join("dna.ulam");
-    if !dna_path.exists() {
-        std::fs::write(&dna_path, DNA_ULAM)?;
-    }
-
-    Ok((dir, cube_path, common_path, dna_path))
+    Ok((dir, cube_path, initial_script_path))
 }
 
 fn cached_glb_path(data_dir: &Path, model_name: &str) -> PathBuf {
@@ -694,7 +707,6 @@ fn compile_model_glb_sha256(library: &ExampleLibrary, model_name: &str) -> Resul
 }
 
 fn compile_ulam_to_glb(
-    _common_path: &Path,
     script_path: &Path,
     glb_path: &Path,
 ) -> Result<(), String> {
@@ -751,7 +763,6 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn spawn_jit_compile(
-    _common_path: PathBuf,
     script_path: PathBuf,
     glb_path: PathBuf,
     tx: mpsc::Sender<BackgroundEvent>,
@@ -920,7 +931,6 @@ fn record_failed_thumbnail(
 
 fn spawn_thumbnail_loader(
     data_dir: PathBuf,
-    _common_path: PathBuf,
     mut items: Vec<String>,
     tx: mpsc::Sender<BackgroundEvent>,
     trigger: std::os::fd::OwnedFd,
@@ -1341,7 +1351,6 @@ fn spawn_oracle_warmup(
 struct UllamaWidget {
     android_app: AndroidApp,
     data_dir: PathBuf,
-    common_path: PathBuf,
     script_path: PathBuf,
     viewer: ViewerWidget,
     model_matches_script: bool,
@@ -1514,7 +1523,6 @@ impl UllamaWidget {
                         }
                         if let Ok(trigger_clone) = self.trigger.try_clone() {
                             spawn_jit_compile(
-                                self.common_path.clone(),
                                 dest,
                                 self.script_path.with_extension("glb"),
                                 self.bg_tx.clone(),
@@ -1561,7 +1569,6 @@ impl UllamaWidget {
                     }
                     if let Ok(trigger_clone) = self.trigger.try_clone() {
                         spawn_jit_compile(
-                            self.common_path.clone(),
                             dest,
                             self.script_path.with_extension("glb"),
                             self.bg_tx.clone(),
@@ -1814,7 +1821,6 @@ impl UllamaWidget {
         if let Ok(thumb_trigger) = self.trigger.try_clone() {
             spawn_thumbnail_loader(
                 self.data_dir.clone(),
-                self.common_path.clone(),
                 runnable,
                 self.bg_tx.clone(),
                 thumb_trigger,
@@ -1979,7 +1985,6 @@ impl UllamaWidget {
         };
         let data_dir = self.data_dir.clone();
         let max_harness_steps = self.max_harness_steps;
-        let common_path = self.common_path.clone();
         let script_path = self.script_path.clone();
         let glb_path = script_path.with_extension("glb");
         let mut history = self
@@ -3276,7 +3281,6 @@ impl Widget for UllamaWidget {
                         self.status = "New model — JIT compiling starter sphere...".to_string();
                         if let Ok(trigger_clone) = self.trigger.try_clone() {
                             spawn_jit_compile(
-                                self.common_path.clone(),
                                 new_path.clone(),
                                 new_path.with_extension("glb"),
                                 self.bg_tx.clone(),
@@ -3342,7 +3346,6 @@ impl Widget for UllamaWidget {
                         let output_glb = cached_glb_path(&self.data_dir, &resolved_name);
                         if let Ok(trigger_clone) = self.trigger.try_clone() {
                             spawn_jit_compile(
-                                self.common_path.clone(),
                                 target_path,
                                 output_glb,
                                 self.bg_tx.clone(),
@@ -3849,13 +3852,13 @@ fn android_main(app: AndroidApp) {
 }
 
 fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
-    let (data_dir, cube_path, common_path, mut script_path) = write_embedded_files(&app)?;
+    let (data_dir, cube_path, mut script_path) = prepare_data_directory(&app)?;
     ensure_fresh_disk_cache(&data_dir);
     let mut initial_model_path = cube_path.clone();
     let mut initial_source = ExampleLibrary::new(Some(data_dir.clone()))
         .load_source("dna.ulam")
         .map(|(_name, source)| source)
-        .unwrap_or_else(|| DNA_ULAM.to_string());
+        .unwrap_or_default();
     let mut should_jit_initial = true;
     let mut initial_status = "JIT compiling dna.ulam...".to_string();
 
@@ -3954,7 +3957,6 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
 
     if should_jit_initial {
         spawn_jit_compile(
-            common_path.clone(),
             script_path.clone(),
             script_path.with_extension("glb"),
             bg_tx.clone(),
@@ -4015,7 +4017,6 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
             Ok(Box::new(UllamaWidget {
                 android_app: app_for_widget,
                 data_dir,
-                common_path,
                 script_path,
                 viewer: viewer_widget,
                 model_matches_script: !should_jit_initial,
