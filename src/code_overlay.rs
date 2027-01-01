@@ -131,6 +131,8 @@ enum SpriteKey {
     Cog { radius_bits: u32, color: [u8; 4] },
     Mic { radius: i32 },
     Sparkles { radius: i32 },
+    Retry { radius: i32, color: [u8; 4] },
+    Lightning { radius: i32, color: [u8; 4] },
     ViewModeSphere { radius: i32, mode: u8 },
 }
 
@@ -259,6 +261,7 @@ pub struct CodeOverlay {
     code_toggle_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     speech_language: SpeechLanguage,
     submit_state: SubmitButtonState,
+    submit_visible: bool,
     status_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
     render_mode: RenderMode,
     wireframe: bool,
@@ -267,8 +270,12 @@ pub struct CodeOverlay {
     log_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_high_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_model_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    log_detail_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    log_detail_bars: u8,       // 1 = errors, 2 = summary, 3 = full
     log_model_label: &'static str,
     log_text: String,
+    log_wrapped_text: String,
+    log_wrapped_max_chars: usize,
     log_style: Vec<Attribute<Style>>,
     log_line_count: i32,
     log_scroll_y: i32,
@@ -295,6 +302,8 @@ pub struct CodeOverlay {
     opaque_backdrop: bool,
     clear_background: bool,
     llm_waiting_phase: Option<f32>,
+    llm_progress_fraction: Option<f32>,
+    llm_progress_label: Option<String>,
     celebration_phase: Option<f32>,
     speech_available: bool,
 }
@@ -357,6 +366,7 @@ impl CodeOverlay {
             code_toggle_rect: [0, 0, 0, 0],
             speech_language: SpeechLanguage::English,
             submit_state: SubmitButtonState::Idle,
+            submit_visible: false,
             status_rect: [0, 0, 0, 0],
             render_mode: RenderMode::Lit,
             wireframe: false,
@@ -365,8 +375,12 @@ impl CodeOverlay {
             log_retry_rect: [0, 0, 0, 0],
             log_high_retry_rect: [0, 0, 0, 0],
             log_model_rect: [0, 0, 0, 0],
+            log_detail_rect: [0, 0, 0, 0],
+            log_detail_bars: 2,
             log_model_label: "Auto",
             log_text: String::new(),
+            log_wrapped_text: String::new(),
+            log_wrapped_max_chars: 0,
             log_style: Vec::new(),
             log_line_count: 0,
             log_scroll_y: 0,
@@ -393,6 +407,8 @@ impl CodeOverlay {
             opaque_backdrop: false,
             clear_background: false,
             llm_waiting_phase: None,
+            llm_progress_fraction: None,
+            llm_progress_label: None,
             celebration_phase: None,
             speech_available,
         }
@@ -711,7 +727,7 @@ impl CodeOverlay {
     }
 
     pub fn is_submit_hit(&self, x: i32, y: i32) -> bool {
-        if self.submit_rect[2] <= self.submit_rect[0] {
+        if !self.submit_visible || self.submit_rect[2] <= self.submit_rect[0] {
             return false;
         }
         let pad = 20;
@@ -719,6 +735,14 @@ impl CodeOverlay {
             && x <= self.submit_rect[2] + pad
             && y >= self.submit_rect[1] - pad
             && y <= self.submit_rect[3] + pad
+    }
+
+    pub fn set_submit_visible(&mut self, visible: bool) {
+        if self.submit_visible != visible {
+            self.submit_visible = visible;
+            self.hud_dirty = true;
+            self.dirty = true;
+        }
     }
 
     pub fn set_submit_state(&mut self, state: SubmitButtonState) {
@@ -805,6 +829,19 @@ impl CodeOverlay {
         };
         if changed {
             self.llm_waiting_phase = phase;
+            self.hud_dirty = true;
+        }
+    }
+
+    pub fn set_llm_progress(&mut self, fraction: Option<f32>, label: Option<String>) {
+        let frac_changed = match (self.llm_progress_fraction, fraction) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 0.005,
+            _ => true,
+        };
+        if frac_changed || self.llm_progress_label != label {
+            self.llm_progress_fraction = fraction;
+            self.llm_progress_label = label;
             self.hud_dirty = true;
         }
     }
@@ -1050,6 +1087,25 @@ impl CodeOverlay {
             && y <= self.log_model_rect[3] + pad
     }
 
+    pub fn is_log_detail_hit(&self, x: i32, y: i32) -> bool {
+        if !self.log_viewer_open || self.log_detail_rect[2] <= self.log_detail_rect[0] {
+            return false;
+        }
+        let pad = 16;
+        x >= self.log_detail_rect[0] - pad
+            && x <= self.log_detail_rect[2] + pad
+            && y >= self.log_detail_rect[1] - pad
+            && y <= self.log_detail_rect[3] + pad
+    }
+
+    pub fn set_log_detail_bars(&mut self, bars: u8) {
+        let clamped = bars.clamp(1, 3);
+        if self.log_detail_bars != clamped {
+            self.log_detail_bars = clamped;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_log_model_label(&mut self, label: &'static str) {
         if self.log_model_label != label {
             self.log_model_label = label;
@@ -1085,9 +1141,11 @@ impl CodeOverlay {
     }
 
     pub fn update_log_text(&mut self, formatted_text: String) {
-        let text_len = formatted_text.len();
-        self.log_line_count = formatted_text.lines().count() as i32;
         self.log_text = formatted_text;
+        self.log_wrapped_max_chars = 0;
+        self.log_wrapped_text.clear();
+        self.log_line_count = self.log_text.lines().count() as i32;
+        let text_len = self.log_text.len();
         self.log_style = if text_len > 0 {
             vec![Attribute {
                 range: 0..text_len,
@@ -1439,7 +1497,7 @@ impl CodeOverlay {
                 );
                 right_edge = vx0 - gap;
 
-                if overlay_open {
+                if overlay_open && self.submit_visible {
                     let sx1 = right_edge;
                     let sx0 = (sx1 - button_size).max(0);
                     self.submit_rect = [sx0, by0, sx1, by1];
@@ -1452,6 +1510,8 @@ impl CodeOverlay {
                         button_radius,
                         self.submit_state,
                     );
+                } else {
+                    self.submit_rect = [0, 0, 0, 0];
                 }
             }
 
@@ -1530,13 +1590,31 @@ impl CodeOverlay {
         if let Some(phase) = self.llm_waiting_phase {
             let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
             let button_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
-            let bar_h = 14;
+            let bar_h = 16;
             let bar_y0 = top_inset + button_size + 14;
             let bar_y1 = bar_y0 + bar_h;
             let margin = 48;
             let bar_x0 = margin;
             let bar_x1 = (view_size.x as i32 - margin).max(bar_x0 + 1);
             let track_w = bar_x1 - bar_x0;
+            // Backdrop pill when over bug panel so progress stays legible.
+            if self.log_viewer_open {
+                let extra_h = if self.llm_progress_label.is_some() { 44 } else { 0 };
+                fill_rounded_rect(
+                    &mut hud_img.as_mut(),
+                    bar_x0 - 16,
+                    bar_y0 - 12,
+                    bar_x1 + 16,
+                    bar_y1 + 12 + extra_h,
+                    20,
+                    rgba8 {
+                        r: 10,
+                        g: 16,
+                        b: 28,
+                        a: 232,
+                    },
+                );
+            }
             // Track background
             fill_rounded_rect(
                 &mut hud_img.as_mut(),
@@ -1549,29 +1627,73 @@ impl CodeOverlay {
                     r: 32,
                     g: 44,
                     b: 64,
-                    a: 220,
+                    a: 235,
                 },
             );
-            // Smooth ping-pong gliding indicator so kids can wait patiently.
-            let seg_w = (track_w / 3).max(bar_h * 2).min(track_w);
-            let travel = (track_w - seg_w).max(0) as f32;
-            let t = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-            let sx0 = bar_x0 + (travel * t).round() as i32;
-            let sx1 = (sx0 + seg_w).min(bar_x1);
-            fill_rounded_rect(
-                &mut hud_img.as_mut(),
-                sx0,
-                bar_y0,
-                sx1,
-                bar_y1,
-                bar_h / 2,
-                rgba8 {
-                    r: 92,
-                    g: 175,
-                    b: 255,
-                    a: 255,
-                },
-            );
+            if let Some(fraction) = self.llm_progress_fraction {
+                let clamped = fraction.clamp(0.03, 1.0);
+                let fill_w = (track_w as f32 * clamped).round() as i32;
+                let fx1 = (bar_x0 + fill_w.max(bar_h)).min(bar_x1);
+                fill_rounded_rect(
+                    &mut hud_img.as_mut(),
+                    bar_x0,
+                    bar_y0,
+                    fx1,
+                    bar_y1,
+                    bar_h / 2,
+                    rgba8 {
+                        r: 92,
+                        g: 175,
+                        b: 255,
+                        a: 255,
+                    },
+                );
+            } else {
+                // Smooth ping-pong gliding indicator when no latency estimate is available.
+                let seg_w = (track_w / 3).max(bar_h * 2).min(track_w);
+                let travel = (track_w - seg_w).max(0) as f32;
+                let t = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                let sx0 = bar_x0 + (travel * t).round() as i32;
+                let sx1 = (sx0 + seg_w).min(bar_x1);
+                fill_rounded_rect(
+                    &mut hud_img.as_mut(),
+                    sx0,
+                    bar_y0,
+                    sx1,
+                    bar_y1,
+                    bar_h / 2,
+                    rgba8 {
+                        r: 92,
+                        g: 175,
+                        b: 255,
+                        a: 255,
+                    },
+                );
+            }
+            if let Some(label) = &self.llm_progress_label {
+                let font = text::default_font();
+                let label_scale = Ratio {
+                    num: (font[0].units_per_em() as u32).max(1),
+                    div: (font[0].units_per_em() as u32).max(1) * 4,
+                };
+                hud_img.commands.push(OverlayCommand::Text(QueuedText {
+                    text: label.clone(),
+                    style: Vec::new(),
+                    color: rgb {
+                        r: srgb_to_linear(220),
+                        g: srgb_to_linear(236),
+                        b: srgb_to_linear(255),
+                    },
+                    scale: label_scale,
+                    offset_px: [bar_x0 as f32, (bar_y1 + 8) as f32],
+                    clip_rect: [
+                        bar_x0 as f32,
+                        (bar_y1 + 2) as f32,
+                        bar_x1 as f32,
+                        (bar_y1 + 56) as f32,
+                    ],
+                }));
+            }
         }
 
         if let Some(t) = self.celebration_phase {
@@ -2224,14 +2346,43 @@ impl CodeOverlay {
                 let selector_y1 = selector_y0 + selector_h;
                 let selector_label = format!("Model: {}", self.log_model_label);
                 let selector_w = ((selector_label.chars().count() as i32 * approx_char_w) + 44)
-                    .clamp(180, (view_size.x as i32 - text_left - 24).max(180));
+                    .clamp(180, (view_size.x as i32 - text_left - 24 - selector_h - 16).max(180));
                 let selector_x0 = text_left;
                 let selector_x1 = selector_x0 + selector_w;
+                let detail_x1 = view_size.x as i32 - 24;
+                let detail_x0 = (detail_x1 - selector_h - 16).max(selector_x1 + 12);
+                self.log_detail_rect = [detail_x0, selector_y0, detail_x1, selector_y1];
                 let log_top = selector_y1 + 16;
                 self.log_model_rect = [selector_x0, selector_y0, selector_x1, selector_y1];
 
+                // Word-wrap log text to panel width.
+                let avail_w = (view_size.x as i32 - text_left - 24).max(120);
+                let max_chars = (avail_w / approx_char_w.max(1)).clamp(20, 200) as usize;
+                if self.log_wrapped_max_chars != max_chars {
+                    let wrapped = wrap_text_lines(&self.log_text, max_chars).join("\n");
+                    self.log_line_count = wrapped.lines().count() as i32;
+                    let wlen = wrapped.len();
+                    self.log_style = if wlen > 0 {
+                        vec![Attribute {
+                            range: 0..wlen,
+                            attribute: Style {
+                                color: rgb {
+                                    r: srgb_to_linear(222),
+                                    g: srgb_to_linear(230),
+                                    b: srgb_to_linear(240),
+                                },
+                                style: FontStyle::Normal,
+                            },
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    self.log_wrapped_text = wrapped;
+                    self.log_wrapped_max_chars = max_chars;
+                }
+
                 img.commands.push(OverlayCommand::Text(QueuedText {
-                    text: self.log_text.clone(),
+                    text: self.log_wrapped_text.clone(),
                     style: self.log_style.clone(),
                     color: text::default_color(),
                     scale,
@@ -2272,6 +2423,56 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
+                // Icon-only detail-level toggle pill (1/2/3 horizontal bars for Errors/Summary/Full).
+                fill_rounded_rect(
+                    &mut img.as_mut(),
+                    detail_x0,
+                    selector_y0,
+                    detail_x1,
+                    selector_y1,
+                    selector_h / 2,
+                    rgba8 {
+                        r: 44,
+                        g: 62,
+                        b: 92,
+                        a: 245,
+                    },
+                );
+                let d_cx = (detail_x0 + detail_x1) / 2;
+                let d_cy = (selector_y0 + selector_y1) / 2;
+                let bar_w_full = (selector_h / 2).max(20);
+                let bar_thick = (selector_h / 11).max(4);
+                let bar_step = (bar_thick + 5).max(8);
+                let bar_col_on = rgba8 {
+                    r: 230,
+                    g: 242,
+                    b: 255,
+                    a: 255,
+                };
+                let bar_col_off = rgba8 {
+                    r: 110,
+                    g: 128,
+                    b: 154,
+                    a: 120,
+                };
+                for idx in 0..3i32 {
+                    let y = d_cy + (idx - 1) * bar_step;
+                    let half = bar_w_full / 2 - idx * 3;
+                    let col = if (idx as u8) < self.log_detail_bars {
+                        bar_col_on
+                    } else {
+                        bar_col_off
+                    };
+                    fill_rounded_rect(
+                        &mut img.as_mut(),
+                        d_cx - half,
+                        y - bar_thick / 2,
+                        d_cx + half,
+                        y + bar_thick / 2,
+                        bar_thick / 2,
+                        col,
+                    );
+                }
                 img.commands.push(OverlayCommand::Text(QueuedText {
                     text: selector_label,
                     style: Vec::new(),
@@ -2322,64 +2523,17 @@ impl CodeOverlay {
                     );
                     let cx = (bx0 + bx1) / 2;
                     let cy = (by0 + by1) / 2;
-                    let r = (btn_h / 4).max(16) as f32;
-                    // Circular retry arrow icon (language-independent).
-                    let segments = 20;
-                    let mut prev: Option<(i32, i32)> = None;
-                    for i in 0..=segments {
-                        let angle = -0.5 + (i as f32 / segments as f32) * 5.0;
-                        let px = (cx as f32 + angle.cos() * r).round() as i32;
-                        let py = (cy as f32 + angle.sin() * r).round() as i32;
-                        if let Some((x0, y0)) = prev {
-                            draw_line(
-                                &mut img.as_mut(),
-                                x0,
-                                y0,
-                                px,
-                                py,
-                                5.0,
-                                rgba8 {
-                                    r: 255,
-                                    g: 255,
-                                    b: 255,
-                                    a: 255,
-                                },
-                            );
-                        }
-                        prev = Some((px, py));
-                    }
-                    if let Some((ax, ay)) = prev {
-                        draw_line(
-                            &mut img.as_mut(),
-                            ax,
-                            ay,
-                            ax - (r * 0.45) as i32,
-                            ay - (r * 0.25) as i32,
-                            5.0,
-                            rgba8 {
-                                r: 255,
-                                g: 255,
-                                b: 255,
-                                a: 255,
-                            },
-                        );
-                        draw_line(
-                            &mut img.as_mut(),
-                            ax,
-                            ay,
-                            ax - (r * 0.1) as i32,
-                            ay - (r * 0.55) as i32,
-                            5.0,
-                            rgba8 {
-                                r: 255,
-                                g: 255,
-                                b: 255,
-                                a: 255,
-                            },
-                        );
-                    }
+                    let icon_r = (btn_h / 4).max(18);
+                    let icon_white = rgba8 {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 255,
+                    };
+                    // Cached sprite retry arrow with tangent arrowhead.
+                    draw_retry_icon(&mut img.as_mut(), cx, cy, icon_r, icon_white);
 
-                    // Higher-reasoning retry pill (purple) with "HIGH" label.
+                    // Higher-reasoning retry pill (purple): retry + lightning + sparkle icon sequence.
                     fill_rounded_rect(
                         &mut img.as_mut(),
                         hx0,
@@ -2394,23 +2548,24 @@ impl CodeOverlay {
                             a: 248,
                         },
                     );
-                    let hi_label = "HIGH";
-                    let hi_w = hi_label.len() as i32 * approx_char_w;
-                    img.commands.push(OverlayCommand::Text(QueuedText {
-                        text: hi_label.to_string(),
-                        style: Vec::new(),
-                        color: rgb {
-                            r: srgb_to_linear(255),
-                            g: srgb_to_linear(255),
-                            b: srgb_to_linear(255),
+                    let hcx = (hx0 + hx1) / 2;
+                    let hcy = (by0 + by1) / 2;
+                    let seq_r = (btn_h / 5).max(14);
+                    let seq_step = (seq_r * 2 + 8).max(32);
+                    draw_retry_icon(&mut img.as_mut(), hcx - seq_step, hcy, seq_r, icon_white);
+                    draw_lightning_icon(
+                        &mut img.as_mut(),
+                        hcx,
+                        hcy,
+                        seq_r,
+                        rgba8 {
+                            r: 255,
+                            g: 224,
+                            b: 96,
+                            a: 255,
                         },
-                        scale,
-                        offset_px: [
-                            ((hx0 + hx1 - hi_w) / 2) as f32,
-                            (by0 + (btn_h - line_height_px) / 2) as f32,
-                        ],
-                        clip_rect: [hx0 as f32, by0 as f32, hx1 as f32, by1 as f32],
-                    }));
+                    );
+                    draw_sparkles_icon(&mut img.as_mut(), hcx + seq_step, hcy, seq_r);
                 } else {
                     self.log_retry_rect = [0, 0, 0, 0];
                     self.log_high_retry_rect = [0, 0, 0, 0];
@@ -5117,6 +5272,186 @@ fn draw_sparkles_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32) {
     });
 }
 
+fn draw_retry_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let pad = r + 8;
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::Retry {
+            radius: r,
+            color: [color.r, color.g, color.b, color.a],
+        },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
+}
+
+fn draw_lightning_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let pad = r + 6;
+    target.commands.push(OverlayCommand::Sprite {
+        key: SpriteKey::Lightning {
+            radius: r,
+            color: [color.r, color.g, color.b, color.a],
+        },
+        rect: [
+            (cx - pad) as f32,
+            (cy - pad) as f32,
+            (pad * 2) as f32,
+            (pad * 2) as f32,
+        ],
+        clip: target.full_clip(),
+    });
+}
+
+fn draw_line_raw(
+    target: &mut Image<&mut [rgba8]>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: f32,
+    color: rgba8,
+) {
+    let w = target.size.x as i32;
+    let h = target.size.y as i32;
+    let half = (thickness * 0.5).max(0.5);
+    let pad = half.ceil() as i32 + 1;
+    let min_x = x0.min(x1).saturating_sub(pad).max(0);
+    let max_x = x0.max(x1).saturating_add(pad).min(w - 1);
+    let min_y = y0.min(y1).saturating_sub(pad).max(0);
+    let max_y = y0.max(y1).saturating_add(pad).min(h - 1);
+    let dx = (x1 - x0) as f32;
+    let dy = (y1 - y0) as f32;
+    let len_sq = dx * dx + dy * dy;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dist = if len_sq <= 1e-4 {
+                ((x - x0) as f32).hypot((y - y0) as f32)
+            } else {
+                let t = (((x - x0) as f32 * dx + (y - y0) as f32 * dy) / len_sq).clamp(0.0, 1.0);
+                let px = x0 as f32 + t * dx;
+                let py = y0 as f32 + t * dy;
+                (x as f32 - px).hypot(y as f32 - py)
+            };
+            let coverage = (half + 0.7 - dist).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let src_a = (color.a as f32 / 255.0) * coverage;
+            let dst = target[xy { x: x as u32, y: y as u32 }];
+            let dst_a = dst.a as f32 / 255.0;
+            let out_a = src_a + dst_a * (1.0 - src_a);
+            if out_a <= 1e-4 {
+                continue;
+            }
+            let blend = |s: u8, d: u8| -> u8 {
+                (((s as f32 * src_a) + (d as f32 * dst_a * (1.0 - src_a))) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            target[xy { x: x as u32, y: y as u32 }] = rgba8 {
+                r: blend(color.r, dst.r),
+                g: blend(color.g, dst.g),
+                b: blend(color.b, dst.b),
+                a: (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+            };
+        }
+    }
+}
+
+fn draw_retry_icon_raw(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let rf = r as f32;
+    let stroke = (rf * 0.22).clamp(2.5, 6.0);
+    // Open clockwise arc from -40° to 260° (300° sweep), leaving a clean gap at the top-right.
+    let start_angle = -0.698_131_7_f32;
+    let sweep = 5.235_987_7_f32;
+    let segments = 32;
+    let mut prev: Option<(i32, i32)> = None;
+    for i in 0..=segments {
+        let angle = start_angle + (i as f32 / segments as f32) * sweep;
+        let px = (cx as f32 + angle.cos() * rf).round() as i32;
+        let py = (cy as f32 + angle.sin() * rf).round() as i32;
+        if let Some((x0, y0)) = prev {
+            draw_line_raw(target, x0, y0, px, py, stroke, color);
+        }
+        prev = Some((px, py));
+    }
+    // Tangent arrowhead at the start of the arc pointing counter-clockwise into the gap.
+    let tip_angle = start_angle;
+    let tx = cx as f32 + tip_angle.cos() * rf;
+    let ty = cy as f32 + tip_angle.sin() * rf;
+    let tan_x = tip_angle.sin();
+    let tan_y = -tip_angle.cos();
+    let rad_x = tip_angle.cos();
+    let rad_y = tip_angle.sin();
+    let wing = rf * 0.52;
+    let back_x = tx - tan_x * wing;
+    let back_y = ty - tan_y * wing;
+    draw_line_raw(
+        target,
+        tx.round() as i32,
+        ty.round() as i32,
+        (back_x + rad_x * (wing * 0.55)).round() as i32,
+        (back_y + rad_y * (wing * 0.55)).round() as i32,
+        stroke,
+        color,
+    );
+    draw_line_raw(
+        target,
+        tx.round() as i32,
+        ty.round() as i32,
+        (back_x - rad_x * (wing * 0.55)).round() as i32,
+        (back_y - rad_y * (wing * 0.55)).round() as i32,
+        stroke,
+        color,
+    );
+}
+
+fn draw_lightning_icon_raw(
+    target: &mut Image<&mut [rgba8]>,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    color: rgba8,
+) {
+    let rf = r as f32;
+    let stroke = (rf * 0.22).clamp(2.5, 5.5);
+    let top = (cx as f32 + rf * 0.18, cy as f32 - rf * 0.92);
+    let mid_l = (cx as f32 - rf * 0.42, cy as f32 + rf * 0.04);
+    let mid_r = (cx as f32 + rf * 0.14, cy as f32 + rf * 0.04);
+    let bot = (cx as f32 - rf * 0.22, cy as f32 + rf * 0.92);
+    draw_line_raw(
+        target,
+        top.0.round() as i32,
+        top.1.round() as i32,
+        mid_l.0.round() as i32,
+        mid_l.1.round() as i32,
+        stroke,
+        color,
+    );
+    draw_line_raw(
+        target,
+        mid_l.0.round() as i32,
+        mid_l.1.round() as i32,
+        mid_r.0.round() as i32,
+        mid_r.1.round() as i32,
+        stroke,
+        color,
+    );
+    draw_line_raw(
+        target,
+        mid_r.0.round() as i32,
+        mid_r.1.round() as i32,
+        bot.0.round() as i32,
+        bot.1.round() as i32,
+        stroke,
+        color,
+    );
+}
+
 fn rasterize_icon_sprite(key: SpriteKey) -> Image<Box<[rgba8]>> {
     let transparent = rgba8 {
         r: 0,
@@ -5174,6 +5509,42 @@ fn rasterize_icon_sprite(key: SpriteKey) -> Image<Box<[rgba8]>> {
             let dim = (pad * 2).max(1) as u32;
             let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
             draw_sparkles_icon_raw(&mut img.as_mut(), pad, pad, radius);
+            img
+        }
+        SpriteKey::Retry { radius, color } => {
+            let pad = radius + 8;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            draw_retry_icon_raw(
+                &mut img.as_mut(),
+                pad,
+                pad,
+                radius,
+                rgba8 {
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                    a: color[3],
+                },
+            );
+            img
+        }
+        SpriteKey::Lightning { radius, color } => {
+            let pad = radius + 6;
+            let dim = (pad * 2).max(1) as u32;
+            let mut img = Image::fill(xy { x: dim, y: dim }, transparent);
+            draw_lightning_icon_raw(
+                &mut img.as_mut(),
+                pad,
+                pad,
+                radius,
+                rgba8 {
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                    a: color[3],
+                },
+            );
             img
         }
         SpriteKey::ViewModeSphere { radius, mode } => {

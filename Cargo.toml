@@ -21,7 +21,7 @@ image-webp = "0.2.5"
 jni = "0.22"
 memmap2 = "0.9"
 notify = "*"
-ui = { git = "https://github.com/Matthias-Fauconneau/ui", features = ["text"] }
+ui = { git = "https://github.com/Matthias-Fauconneau/ui", features = ["text", "edit"] }
 ulam = { git = "https://github.com/Matthias-Fauconneau/ulam", features = ["full"] }
 viewer = { git = "https://github.com/Matthias-Fauconneau/viewer" }
 

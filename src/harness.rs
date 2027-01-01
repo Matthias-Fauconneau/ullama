@@ -109,6 +109,43 @@ pub struct CapturedViewImage {
     pub base64_data: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DocDetailLevel {
+    Index,
+    #[default]
+    Signatures,
+    Full,
+}
+
+impl DocDetailLevel {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "index" | "names" => Some(Self::Index),
+            "sig" | "signature" | "signatures" => Some(Self::Signatures),
+            "full" | "doc" | "docs" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogDetailLevel {
+    Errors,
+    #[default]
+    Summary,
+    Full,
+}
+
+impl LogDetailLevel {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Errors => Self::Summary,
+            Self::Summary => Self::Full,
+            Self::Full => Self::Errors,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HarnessCommand {
     WriteUlamFull(String),
@@ -120,6 +157,10 @@ pub enum HarnessCommand {
     },
     WriteTodo(String),
     ListExamples,
+    Help {
+        target: String,
+        detail: DocDetailLevel,
+    },
     ReadFile {
         name: String,
         start_line: Option<usize>,
@@ -241,13 +282,138 @@ pub fn measure_duration<T>(action: impl FnOnce() -> T) -> (T, u64) {
     (result, latency_ms)
 }
 
-/// Formats `harness_replay.jsonl` into a concise, human-readable latency and replay view,
-/// grouping entries newest-turn-first so the latest run appears at the top of the overlay.
-/// Filters replay log JSONL entries to the full conversation for `model_stem`,
-/// including turn durations and per-step latencies, newest turn first.
-pub fn format_model_conversation_for_viewer(
+/// Formats a Unix millisecond timestamp as `HH:MM:SS` if on the same UTC day as `now_ms`,
+/// otherwise `YYYY-MM-DD HH:MM`.
+pub fn format_timestamp_label(timestamp_ms: u64, now_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return String::new();
+    }
+    let total_secs = timestamp_ms / 1000;
+    let now_secs = now_ms / 1000;
+    let days = (total_secs / 86_400) as i64;
+    let now_days = (now_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let _second = secs_of_day % 60;
+    if days == now_days {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        let (year, month, day) = civil_from_days(days);
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = y + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
+}
+
+/// Estimates typical single-round LLM latency in milliseconds using recent replay entries,
+/// reasoning effort, and approximate context length.
+pub fn estimate_round_latency_ms(
+    jsonl: &str,
+    model_hint: &str,
+    reasoning_effort: Option<&str>,
+    context_chars: usize,
+) -> u64 {
+    let mut matching_samples = Vec::new();
+    let mut all_samples = Vec::new();
+    let hint_lower = model_hint.to_ascii_lowercase();
+    for line in jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if entry.get("event").and_then(|v| v.as_str()) != Some("model_response") {
+            continue;
+        }
+        if entry.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(latency_ms) = entry.get("latency_ms").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        if latency_ms < 200 || latency_ms > 180_000 {
+            continue;
+        }
+        all_samples.push(latency_ms);
+        let provider = entry
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let model = entry
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !hint_lower.is_empty()
+            && (provider.contains(&hint_lower) || model.contains(&hint_lower))
+        {
+            matching_samples.push(latency_ms);
+        }
+    }
+
+    let pool = if matching_samples.len() >= 2 {
+        matching_samples
+    } else {
+        all_samples
+    };
+
+    let base_ms = if pool.is_empty() {
+        8_000u64
+    } else {
+        let mut recent: Vec<u64> = pool.into_iter().rev().take(12).collect();
+        recent.sort_unstable();
+        recent[recent.len() / 2]
+    };
+
+    let effort_multiplier = match reasoning_effort {
+        Some("high") => 1.8,
+        Some("medium") => 1.25,
+        _ => 1.0,
+    };
+    let context_extra_ms = (context_chars.saturating_sub(12_000) / 8_000) as u64 * 750;
+    let estimated = (base_ms as f64 * effort_multiplier) as u64 + context_extra_ms;
+    estimated.clamp(1_500, 120_000)
+}
+
+/// Formats replay log entries for `model_stem` at the requested `LogDetailLevel`, newest turn first.
+pub fn format_model_log_for_viewer(
     jsonl: &str,
     model_stem: &str,
+    detail: LogDetailLevel,
+    max_entries: usize,
+) -> String {
+    match detail {
+        LogDetailLevel::Errors => format_model_errors_for_viewer(jsonl, model_stem, max_entries),
+        LogDetailLevel::Summary => {
+            format_model_conversation_with_detail(jsonl, model_stem, false, max_entries)
+        }
+        LogDetailLevel::Full => {
+            format_model_conversation_with_detail(jsonl, model_stem, true, max_entries)
+        }
+    }
+}
+
+fn format_model_conversation_with_detail(
+    jsonl: &str,
+    model_stem: &str,
+    include_full_details: bool,
     max_entries: usize,
 ) -> String {
     let suffix = format!("-{model_stem}");
@@ -270,7 +436,19 @@ pub fn format_model_conversation_for_viewer(
     if filtered_lines.is_empty() {
         return String::new();
     }
-    format_replay_log_for_viewer(&filtered_lines.join("\n"), max_entries)
+    format_replay_log_with_detail(&filtered_lines.join("\n"), include_full_details, max_entries)
+}
+
+/// Formats `harness_replay.jsonl` into a concise, human-readable latency and replay view,
+/// grouping entries newest-turn-first so the latest run appears at the top of the overlay.
+/// Filters replay log JSONL entries to the full conversation for `model_stem`,
+/// including turn durations and per-step latencies, newest turn first.
+pub fn format_model_conversation_for_viewer(
+    jsonl: &str,
+    model_stem: &str,
+    max_entries: usize,
+) -> String {
+    format_model_conversation_with_detail(jsonl, model_stem, true, max_entries)
 }
 
 /// Filters replay log JSONL entries to errors relevant to `model_stem`, newest first.
@@ -318,6 +496,7 @@ pub fn format_model_errors_for_viewer(jsonl: &str, model_stem: &str, max_entries
         entries.drain(0..keep_from);
     }
 
+    let now_ms = now_unix_ms();
     let mut lines = Vec::new();
     let mut last_turn_id = String::new();
     for entry in entries.into_iter().rev() {
@@ -325,11 +504,26 @@ pub fn format_model_errors_for_viewer(jsonl: &str, model_stem: &str, max_entries
             .get("turn_id")
             .and_then(|value| value.as_str())
             .unwrap_or("unknown");
+        let ts_ms = entry
+            .get("timestamp_ms")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let ts_label = format_timestamp_label(ts_ms, now_ms);
+        let ts_prefix = if ts_label.is_empty() {
+            String::new()
+        } else {
+            format!("[{ts_label}] ")
+        };
         if turn_id != last_turn_id {
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            lines.push(format!("=== TURN {turn_id} ==="));
+            let turn_header = if ts_label.is_empty() {
+                format!("--- Error ({turn_id}) ---")
+            } else {
+                format!("--- {ts_label} ---")
+            };
+            lines.push(turn_header);
             last_turn_id = turn_id.to_string();
         }
         let event = entry
@@ -340,12 +534,20 @@ pub fn format_model_errors_for_viewer(jsonl: &str, model_stem: &str, max_entries
             .get("error")
             .and_then(|value| value.as_str())
             .unwrap_or("failed");
-        lines.push(format!("[{event}] {err}"));
+        lines.push(format!("{ts_prefix}{event}: {err}"));
     }
     lines.join("\n")
 }
 
 pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
+    format_replay_log_with_detail(jsonl, true, max_entries)
+}
+
+fn format_replay_log_with_detail(
+    jsonl: &str,
+    include_full_details: bool,
+    max_entries: usize,
+) -> String {
     let mut entries: Vec<serde_json::Value> = jsonl
         .lines()
         .filter_map(|line| {
@@ -368,6 +570,7 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
         entries.drain(0..keep_from);
     }
 
+    let now_ms = now_unix_ms();
     let mut output_lines = Vec::new();
     let mut last_turn_id = String::new();
     for entry in entries.into_iter().rev() {
@@ -375,11 +578,28 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
             .get("turn_id")
             .and_then(|value| value.as_str())
             .unwrap_or("unknown");
+        let ts_ms = entry
+            .get("timestamp_ms")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let ts_label = format_timestamp_label(ts_ms, now_ms);
+        let ts_prefix = if ts_label.is_empty() {
+            String::new()
+        } else {
+            format!("[{ts_label}] ")
+        };
         if turn_id != last_turn_id {
             if !output_lines.is_empty() {
                 output_lines.push(String::new());
             }
-            output_lines.push(format!("=== TURN {turn_id} ==="));
+            let turn_header = if include_full_details {
+                format!("=== TURN {turn_id} ===")
+            } else if !ts_label.is_empty() {
+                format!("--- {ts_label} ---")
+            } else {
+                "--- Run ---".to_string()
+            };
+            output_lines.push(turn_header);
             last_turn_id = turn_id.to_string();
         }
 
@@ -397,9 +617,10 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
                     .get("has_image")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
+                let img_tag = if has_image { " (+photo)" } else { "" };
                 output_lines.push(format!(
-                    "[start] img={has_image} prompt={}",
-                    truncate_preview(prompt, 120)
+                    "{ts_prefix}Prompt{img_tag}: {}",
+                    truncate_preview(prompt, if include_full_details { 240 } else { 120 })
                 ));
             }
             "turn_end" => {
@@ -419,14 +640,28 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
                     .get("last_model")
                     .and_then(|value| value.as_str())
                     .unwrap_or("-");
-                output_lines.push(format!(
-                    "[end] ok={ok} total={total_ms}ms steps={steps} model={model}"
-                ));
+                let status_label = if ok { "Done" } else { "Failed" };
+                let total_secs = total_ms as f64 / 1000.0;
+                if include_full_details {
+                    output_lines.push(format!(
+                        "{ts_prefix}{status_label} in {total_secs:.1}s ({steps} rounds, {model})"
+                    ));
+                } else {
+                    output_lines.push(format!(
+                        "{ts_prefix}{status_label} in {total_secs:.1}s ({steps} rounds)"
+                    ));
+                }
                 if let Some(error) = entry.get("error").and_then(|value| value.as_str()) {
-                    output_lines.push(format!("  err: {}", truncate_preview(error, 160)));
+                    output_lines.push(format!(
+                        "  Error: {}",
+                        truncate_preview(error, if include_full_details { 400 } else { 160 })
+                    ));
                 }
             }
             "model_request" => {
+                if !include_full_details {
+                    continue;
+                }
                 let step = entry
                     .get("step")
                     .and_then(|value| value.as_u64())
@@ -439,7 +674,7 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
                     .get("message_count")
                     .and_then(|value| value.as_u64())
                     .unwrap_or(0);
-                output_lines.push(format!("[req #{step}] {provider} msgs={count}"));
+                output_lines.push(format!("{ts_prefix}Request #{step} -> {provider} ({count} msgs)"));
             }
             "model_response" => {
                 let step = entry
@@ -454,6 +689,7 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
                     .get("latency_ms")
                     .and_then(|value| value.as_u64())
                     .unwrap_or(0);
+                let latency_secs = latency_ms as f64 / 1000.0;
                 let ok = entry
                     .get("ok")
                     .and_then(|value| value.as_bool())
@@ -467,55 +703,66 @@ pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
                         .get("output_chars")
                         .and_then(|value| value.as_u64())
                         .unwrap_or(0);
-                    let cache_summary = entry
-                        .get("usage")
-                        .and_then(|usage| usage.as_object())
-                        .map(|usage| {
-                            let mut parts = Vec::new();
-                            let cached = usage
-                                .get("cached_tokens")
-                                .or_else(|| usage.get("cache_n"))
-                                .and_then(|value| value.as_u64());
-                            let prompt_tokens = usage
-                                .get("prompt_tokens")
-                                .and_then(|value| value.as_u64());
-                            match (cached, prompt_tokens) {
-                                (Some(c), Some(p)) => parts.push(format!("cache={c}/{p}")),
-                                (Some(c), None) => parts.push(format!("cache={c}")),
-                                (None, Some(p)) => parts.push(format!("prompt={p}")),
-                                (None, None) => {}
-                            }
-                            if let Some(ttft) = usage
-                                .get("time_to_first_token")
-                                .and_then(|value| value.as_f64())
-                            {
-                                parts.push(format!("ttft={ttft:.2}s"));
-                            }
-                            if let Some(tps) = usage
-                                .get("tokens_per_second")
-                                .and_then(|value| value.as_f64())
-                            {
-                                parts.push(format!("tps={tps:.1}"));
-                            }
-                            if let Some(reasoning) = usage
-                                .get("reasoning_tokens")
-                                .and_then(|value| value.as_u64())
-                                .filter(|count| *count > 0)
-                            {
-                                parts.push(format!("reason={reasoning}"));
-                            }
-                            if parts.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" {}", parts.join(" "))
-                            }
-                        })
-                        .unwrap_or_default();
-                    output_lines.push(format!(
-                        "[res #{step}] {provider} ({model}) {latency_ms}ms {chars}c{cache_summary}"
-                    ));
-                    if let Some(content) = entry.get("content").and_then(|value| value.as_str()) {
-                        output_lines.push(format!("  {}", truncate_preview(content, 140)));
+                    let cache_summary = if include_full_details {
+                        entry
+                            .get("usage")
+                            .and_then(|usage| usage.as_object())
+                            .map(|usage| {
+                                let mut parts = Vec::new();
+                                let cached = usage
+                                    .get("cached_tokens")
+                                    .or_else(|| usage.get("cache_n"))
+                                    .and_then(|value| value.as_u64());
+                                let prompt_tokens = usage
+                                    .get("prompt_tokens")
+                                    .and_then(|value| value.as_u64());
+                                match (cached, prompt_tokens) {
+                                    (Some(c), Some(p)) => parts.push(format!("cache={c}/{p}")),
+                                    (Some(c), None) => parts.push(format!("cache={c}")),
+                                    (None, Some(p)) => parts.push(format!("prompt={p}")),
+                                    (None, None) => {}
+                                }
+                                if let Some(ttft) = usage
+                                    .get("time_to_first_token")
+                                    .and_then(|value| value.as_f64())
+                                {
+                                    parts.push(format!("ttft={ttft:.2}s"));
+                                }
+                                if let Some(tps) = usage
+                                    .get("tokens_per_second")
+                                    .and_then(|value| value.as_f64())
+                                {
+                                    parts.push(format!("tps={tps:.1}"));
+                                }
+                                if let Some(reasoning) = usage
+                                    .get("reasoning_tokens")
+                                    .and_then(|value| value.as_u64())
+                                    .filter(|count| *count > 0)
+                                {
+                                    parts.push(format!("reason={reasoning}"));
+                                }
+                                if parts.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" {}", parts.join(" "))
+                                }
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if include_full_details {
+                        output_lines.push(format!(
+                            "{ts_prefix}Round #{step} {provider} ({model}) {latency_secs:.1}s {chars}c{cache_summary}"
+                        ));
+                        if let Some(content) = entry.get("content").and_then(|value| value.as_str())
+                        {
+                            output_lines.push(format!("  {}", truncate_preview(content, 200)));
+                        }
+                    } else {
+                        output_lines.push(format!(
+                            "{ts_prefix}Round #{step}: {latency_secs:.1}s ({provider})"
+                        ));
                     }
                 } else {
                     let error = entry
@@ -1106,8 +1353,117 @@ pub fn build_warmup_messages() -> Vec<HarnessMessage> {
     ]
 }
 
+pub fn format_builtin_docs(detail: DocDetailLevel) -> String {
+    #[cfg(target_os = "android")]
+    {
+        let ulam_detail = match detail {
+            DocDetailLevel::Index => ulam::builtins::BuiltinDocDetail::Index,
+            DocDetailLevel::Signatures => ulam::builtins::BuiltinDocDetail::Signatures,
+            DocDetailLevel::Full => ulam::builtins::BuiltinDocDetail::Full,
+        };
+        ulam::builtins::format_builtins_markdown_with_detail(ulam_detail)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let label = match detail {
+            DocDetailLevel::Index => "index",
+            DocDetailLevel::Signatures => "signatures",
+            DocDetailLevel::Full => "full",
+        };
+        format!("# Builtin Functions ({label})\n(Available on Android build with embedded ulam crate.)\n")
+    }
+}
+
+pub fn format_module_docs(module_name: &str, source: &str, detail: DocDetailLevel) -> String {
+    let mut entries: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut pending_docs: Vec<String> = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if let Some(comment) = trimmed.strip_prefix("///") {
+            pending_docs.push(comment.trim().to_string());
+            idx += 1;
+            continue;
+        }
+        if trimmed.is_empty() {
+            pending_docs.clear();
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with("fn ") {
+            let mut signature = trimmed.to_string();
+            while !signature.contains('{') && !signature.contains(';') && !signature.contains('=') && idx + 1 < lines.len() {
+                idx += 1;
+                signature.push(' ');
+                signature.push_str(lines[idx].trim());
+            }
+            if let Some(brace) = signature.find('{') {
+                signature.truncate(brace);
+            } else if let Some(eq) = signature.find('=') {
+                signature.truncate(eq);
+            } else if let Some(semi) = signature.find(';') {
+                signature.truncate(semi);
+            }
+            let signature = signature.trim().to_string();
+            let name = signature
+                .strip_prefix("fn ")
+                .and_then(|rest| rest.split('(').next())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                entries.push((name, signature, std::mem::take(&mut pending_docs)));
+            } else {
+                pending_docs.clear();
+            }
+        } else {
+            pending_docs.clear();
+        }
+        idx += 1;
+    }
+
+    if entries.is_empty() {
+        return format!("HELP {module_name}: no top-level functions found.");
+    }
+
+    match detail {
+        DocDetailLevel::Index => {
+            let names: Vec<&str> = entries.iter().map(|(name, _, _)| name.as_str()).collect();
+            format!("# {module_name} (Index)\n{}\n", names.join(", "))
+        }
+        DocDetailLevel::Signatures => {
+            let mut out = format!("# {module_name} (Signatures)\n```ulam\n");
+            for (_, sig, _) in entries {
+                out.push_str(&sig);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+            out
+        }
+        DocDetailLevel::Full => {
+            let mut out = format!("# {module_name} (Full)\n```ulam\n");
+            for (_, sig, docs) in entries {
+                for doc in docs {
+                    out.push_str(&format!("/// {doc}\n"));
+                }
+                out.push_str(&sig);
+                out.push('\n');
+            }
+            out.push_str("```\n");
+            out
+        }
+    }
+}
+
 pub fn build_system_prompt(embedded_example_names: &[String]) -> String {
     let examples_csv = embedded_example_names.join(", ");
+    let builtin_index = format_builtin_docs(DocDetailLevel::Index);
+    let common_index = BUNDLED_EXAMPLES
+        .iter()
+        .find(|(name, _)| *name == "common.ulam")
+        .map(|(_, content)| format_module_docs("common.ulam", content, DocDetailLevel::Index))
+        .unwrap_or_default();
     format!(
         "You are an expert in the ulam procedural 3D modeling language.\n\
 Always preserve `fn main(seed: int) -> Surface` and valid helper functions.\n\n\
@@ -1138,10 +1494,14 @@ Dependency edits are automatically checked against all other models that use it 
 4. Read-only inspection / preview commands (one per line):\n\
 ```tool\n\
 list\n\
+help [builtins|<file.ulam>] [index|signatures|full]\n\
 read <file.ulam> [start-end]\n\
 grep <pattern> [file.ulam]\n\
 view\n\
 ```\n\n\
+# Builtins & Common Helpers Index\n\
+{builtin_index}\
+{common_index}\n\
 # Embedded Examples (stable order)\n\
 {examples_csv}\n\n\
 If you include `tool` commands, you will receive their output (and rendered image for `view`) in the next turn. \
@@ -1308,6 +1668,25 @@ fn parse_tool_lines(text: &str, commands: &mut Vec<HarnessCommand>) {
         match verb.to_ascii_lowercase().as_str() {
             "list" => commands.push(HarnessCommand::ListExamples),
             "view" => commands.push(HarnessCommand::View),
+            "help" => {
+                let first = parts.next();
+                let second = parts.next();
+                let (target, detail) = match (first, second) {
+                    (None, _) => ("builtins".to_string(), DocDetailLevel::Index),
+                    (Some(arg), None) => {
+                        if let Some(parsed_detail) = DocDetailLevel::parse(arg) {
+                            ("builtins".to_string(), parsed_detail)
+                        } else {
+                            (arg.to_string(), DocDetailLevel::Signatures)
+                        }
+                    }
+                    (Some(target), Some(detail_str)) => (
+                        target.to_string(),
+                        DocDetailLevel::parse(detail_str).unwrap_or(DocDetailLevel::Signatures),
+                    ),
+                };
+                commands.push(HarnessCommand::Help { target, detail });
+            }
             "read" => {
                 let Some(target) = parts.next() else {
                     continue;
@@ -1652,6 +2031,18 @@ pub fn run_turn_with_dep_verifier(
                         library.list_names().join("\n")
                     ));
                 }
+                HarnessCommand::Help { target, detail } => {
+                    let output = if target.eq_ignore_ascii_case("builtins")
+                        || target.eq_ignore_ascii_case("builtin")
+                    {
+                        format_builtin_docs(detail)
+                    } else if let Some((resolved_name, source)) = working_library.load_source(&target) {
+                        format_module_docs(&resolved_name, &source, detail)
+                    } else {
+                        format!("ERROR: unknown help target '{target}' (use 'builtins' or a module filename like 'common.ulam').")
+                    };
+                    feedback_sections.push(format!("HELP:\n{output}"));
+                }
                 HarnessCommand::ReadFile {
                     name,
                     start_line,
@@ -1672,6 +2063,7 @@ pub fn run_turn_with_dep_verifier(
             || feedback_sections.iter().any(|section| {
                 section.starts_with("FILE ")
                     || section.starts_with("EXAMPLES:")
+                    || section.starts_with("HELP:")
                     || section.starts_with("ERROR:")
                     || section.starts_with("PATCH_ULAM ERROR:")
                     || section.starts_with("No matches")
@@ -1947,9 +2339,53 @@ view
         let turn2_index = formatted.find("=== TURN 2-dna ===").unwrap();
         let turn1_index = formatted.find("=== TURN 1-dna ===").unwrap();
         assert!(turn2_index < turn1_index);
-        assert!(formatted.contains("840ms"));
-        assert!(formatted.contains("total=910ms"));
+        assert!(formatted.contains("0.8s"));
+        assert!(formatted.contains("0.9s"));
         assert!(formatted.contains("jit=42ms"));
+    }
+
+    #[test]
+    fn parse_commands_supports_help_tool() {
+        let reply = "```tool\nhelp\nhelp signatures\nhelp common.ulam full\n```";
+        let commands = parse_commands(reply);
+        assert_eq!(
+            commands,
+            vec![
+                HarnessCommand::Help {
+                    target: "builtins".to_string(),
+                    detail: DocDetailLevel::Index,
+                },
+                HarnessCommand::Help {
+                    target: "builtins".to_string(),
+                    detail: DocDetailLevel::Signatures,
+                },
+                HarnessCommand::Help {
+                    target: "common.ulam".to_string(),
+                    detail: DocDetailLevel::Full,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn format_timestamp_label_shows_time_today_and_date_when_older() {
+        let now_ms = 1_798_820_000_000u64;
+        let same_day = format_timestamp_label(now_ms - 60_000, now_ms);
+        assert!(same_day.len() == 5 && same_day.contains(':'));
+        let older = format_timestamp_label(now_ms - 3 * 86_400_000, now_ms);
+        assert!(older.contains('-') && older.contains(':'));
+    }
+
+    #[test]
+    fn estimate_round_latency_respects_reasoning_effort() {
+        let sample = [
+            r#"{"event":"model_response","provider":"gemini","model":"g4","ok":true,"latency_ms":4000}"#,
+            r#"{"event":"model_response","provider":"gemini","model":"g4","ok":true,"latency_ms":6000}"#,
+        ]
+        .join("\n");
+        let normal = estimate_round_latency_ms(&sample, "gemini", None, 4000);
+        let high = estimate_round_latency_ms(&sample, "gemini", Some("high"), 4000);
+        assert!(high > normal);
     }
 
     #[test]

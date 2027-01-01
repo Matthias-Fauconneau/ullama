@@ -1361,12 +1361,18 @@ struct UllamaWidget {
     speech_language: SpeechLanguage,
     conversation_histories: std::collections::HashMap<PathBuf, Vec<HarnessMessage>>,
     prompt: String,
+    prompt_edit: ui::edit::Edit<'static, 'static>,
     prompt_focused: bool,
     rename_focused: bool,
     rename_text: String,
+    rename_edit: ui::edit::Edit<'static, 'static>,
     ime_height_px: i32,
     llm_busy: bool,
     llm_wait_start: Option<Instant>,
+    llm_round: usize,
+    llm_round_start: Option<Instant>,
+    llm_round_timings_ms: Vec<u64>,
+    llm_estimated_round_ms: u64,
     celebration_start: Option<Instant>,
     celebrate_next_glb: bool,
     busy_model_path: Option<PathBuf>,
@@ -1374,6 +1380,8 @@ struct UllamaWidget {
     pending_model_slug: Option<String>,
     status: String,
     model_choice: openrouter::ModelChoice,
+    log_detail_level: harness::LogDetailLevel,
+    last_submitted_sha256: std::collections::HashMap<PathBuf, String>,
     last_compile_error: Option<(String, String)>,
     open_progress: f32,
     target_open: f32,
@@ -1617,9 +1625,35 @@ impl UllamaWidget {
         false
     }
 
+    fn sync_submit_visibility(&mut self) {
+        let Some(current_source) = self.overlay.as_ref().map(|o| o.source().to_string()) else {
+            return;
+        };
+        let current_hash = relay_examples::sha256_hex(current_source.as_bytes());
+        let known_hash = self
+            .last_submitted_sha256
+            .get(&self.script_path)
+            .cloned()
+            .or_else(|| {
+                let name = self
+                    .script_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())?;
+                let manifest_hash = relay_examples::load_manifest_sha256(&self.data_dir, &name)?;
+                self.last_submitted_sha256
+                    .insert(self.script_path.clone(), manifest_hash.clone());
+                Some(manifest_hash)
+            });
+        let changed = known_hash.as_deref() != Some(current_hash.as_str());
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_submit_visible(changed);
+        }
+    }
+
     fn cancel_model_rename(&mut self) {
         self.rename_focused = false;
         self.rename_text.clear();
+        self.rename_edit.clear();
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.set_rename_text(None);
         }
@@ -1682,6 +1716,7 @@ impl UllamaWidget {
         android_intent::hide_prompt_keyboard(&self.android_app);
         let raw = self.rename_text.trim().to_string();
         self.rename_text.clear();
+        self.rename_edit.clear();
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.set_rename_text(None);
         }
@@ -1813,10 +1848,14 @@ impl UllamaWidget {
             retry_error = Some(err_detail);
         }
 
-        let conversation_log =
-            harness::format_model_conversation_for_viewer(&raw_log, &active_stem, 200);
+        let conversation_log = harness::format_model_log_for_viewer(
+            &raw_log,
+            &active_stem,
+            self.log_detail_level,
+            200,
+        );
         if !conversation_log.is_empty() {
-            sections.push(format!("=== CONVERSATION ({active_name}) ===\n{conversation_log}"));
+            sections.push(format!("=== {active_name} ===\n{conversation_log}"));
         }
 
         if sections.is_empty() {
@@ -1846,39 +1885,14 @@ impl UllamaWidget {
     }
 
     fn waiting_tip(&self, step: usize) -> &'static str {
-        match self.speech_language {
-            SpeechLanguage::French => match step % 6 {
-                0 => "1/6 - On imagine la forme...",
-                1 => "2/6 - Astuce: les courbes lissent la 3D",
-                2 => "3/6 - Astuce: la symetrie accelere tout",
-                3 => "4/6 - Astuce: les normales guident la lumiere",
-                4 => "5/6 - Astuce: rugosite = mat ou brillant",
-                _ => "6/6 - Derniers reglages et rendu...",
-            },
-            SpeechLanguage::German => match step % 6 {
-                0 => "1/6 - Form wird entworfen...",
-                1 => "2/6 - Tipp: Kurven machen 3D weich",
-                2 => "3/6 - Tipp: Symmetrie spart Arbeit",
-                3 => "4/6 - Tipp: Normalen lenken das Licht",
-                4 => "5/6 - Tipp: Rauheit = matt oder glanz",
-                _ => "6/6 - Letzter Schliff und Render...",
-            },
-            SpeechLanguage::Spanish => match step % 6 {
-                0 => "1/6 - Imaginando la forma...",
-                1 => "2/6 - Consejo: las curvas suavizan el 3D",
-                2 => "3/6 - Consejo: la simetria ayuda mucho",
-                3 => "4/6 - Consejo: las normales guian la luz",
-                4 => "5/6 - Consejo: rugosidad = mate o brillo",
-                _ => "6/6 - Ultimos retoques y render...",
-            },
-            SpeechLanguage::English => match step % 6 {
-                0 => "1/6 - Sketching the shape...",
-                1 => "2/6 - Tip: curves make 3D smooth",
-                2 => "3/6 - Tip: symmetry saves shapes",
-                3 => "4/6 - Tip: normals guide the light",
-                4 => "5/6 - Tip: roughness = matte or shiny",
-                _ => "6/6 - Finishing touches & render...",
-            },
+        let _ = self.speech_language;
+        match step {
+            0 => "Round 1/6",
+            1 => "Round 2/6",
+            2 => "Round 3/6",
+            3 => "Round 4/6",
+            4 => "Round 5/6",
+            _ => "Round 6/6",
         }
     }
 
@@ -1903,6 +1917,18 @@ impl UllamaWidget {
         };
         self.llm_busy = true;
         self.llm_wait_start = Some(Instant::now());
+        self.llm_round = 1;
+        self.llm_round_start = Some(Instant::now());
+        self.llm_round_timings_ms.clear();
+        let replay_raw =
+            std::fs::read_to_string(self.data_dir.join("logs/harness_replay.jsonl"))
+                .unwrap_or_default();
+        self.llm_estimated_round_ms = harness::estimate_round_latency_ms(
+            &replay_raw,
+            model_choice.label(),
+            reasoning_effort,
+            current_source.len() + prompt.len(),
+        );
         self.busy_model_path = Some(self.script_path.clone());
         if is_unnamed_new_model(&self.script_path) && self.pending_model_slug.is_none() {
             self.pending_model_slug = Some(slug_from_prompt(&prompt));
@@ -1915,6 +1941,7 @@ impl UllamaWidget {
             overlay.set_busy_model(busy_name);
         }
         self.prompt.clear();
+        self.prompt_edit.clear();
         self.prompt_focused = false;
         android_intent::hide_prompt_keyboard(&self.android_app);
         self.status = self.waiting_tip(0).to_string();
@@ -2414,15 +2441,38 @@ impl Widget for UllamaWidget {
         }
         if self.llm_busy {
             let start = *self.llm_wait_start.get_or_insert_with(Instant::now);
+            let round_start = *self.llm_round_start.get_or_insert(start);
             let phase = (start.elapsed().as_secs_f32() / 1.8).fract();
+            let round_elapsed_ms = round_start.elapsed().as_millis() as u64;
+            let est_ms = self.llm_estimated_round_ms.max(1_500);
+            let fraction = (round_elapsed_ms as f32 / est_ms as f32).clamp(0.03, 0.96);
+            let mut label = format!(
+                "Round {}/{}  {:.1}s / ~{:.1}s",
+                self.llm_round.clamp(1, harness::MAX_HARNESS_STEPS),
+                harness::MAX_HARNESS_STEPS,
+                round_elapsed_ms as f32 / 1000.0,
+                est_ms as f32 / 1000.0
+            );
+            if !self.llm_round_timings_ms.is_empty() {
+                let prev: Vec<String> = self
+                    .llm_round_timings_ms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ms)| format!("{}: {:.1}s", i + 1, *ms as f32 / 1000.0))
+                    .collect();
+                label.push_str(&format!("  [{}]", prev.join(", ")));
+            }
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.set_llm_waiting_phase(Some(phase));
+                overlay.set_llm_progress(Some(fraction), Some(label));
             }
             let _ = ui::trigger(&self.trigger);
         } else {
             self.llm_wait_start = None;
+            self.llm_round_start = None;
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.set_llm_waiting_phase(None);
+                overlay.set_llm_progress(None, None);
             }
         }
         if let Some(start) = self.celebration_start {
@@ -2672,6 +2722,7 @@ impl Widget for UllamaWidget {
                             overlay.set_loading_model(Some(model_name));
                             overlay.set_submit_state(SubmitButtonState::Idle);
                         }
+                        self.sync_submit_visibility();
                         need_paint = true;
                     }
                     BackgroundEvent::TodoUpdated { path } => {
@@ -2733,6 +2784,13 @@ impl Widget for UllamaWidget {
                         need_paint = true;
                     }
                     BackgroundEvent::ExampleSubmitted { ok, message } => {
+                        if ok
+                            && let Some(source) = self.overlay.as_ref().map(|o| o.source().to_string())
+                        {
+                            let hash = relay_examples::sha256_hex(source.as_bytes());
+                            self.last_submitted_sha256
+                                .insert(self.script_path.clone(), hash);
+                        }
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_submit_state(if ok {
                                 SubmitButtonState::Success
@@ -2740,6 +2798,7 @@ impl Widget for UllamaWidget {
                                 SubmitButtonState::Failed
                             });
                         }
+                        self.sync_submit_visibility();
                         if !self.llm_busy {
                             self.status = message;
                         }
@@ -2805,20 +2864,24 @@ impl Widget for UllamaWidget {
                     }
                     BackgroundEvent::PromptText(text) => {
                         if self.rename_focused {
+                            self.rename_edit.set_text(text.clone());
                             self.rename_text = text;
                             if let Some(overlay) = self.overlay.as_mut() {
                                 overlay.set_rename_text(Some(self.rename_text.clone()));
                             }
                         } else {
+                            self.prompt_edit.set_text(text.clone());
                             self.prompt = text;
                         }
                         need_paint = true;
                     }
                     BackgroundEvent::PromptSubmit(text) => {
                         if self.rename_focused {
+                            self.rename_edit.set_text(text.clone());
                             self.rename_text = text;
                             self.commit_model_rename();
                         } else {
+                            self.prompt_edit.set_text(text.clone());
                             self.prompt = text;
                             self.prompt_focused = false;
                             self.submit_prompt();
@@ -2826,6 +2889,7 @@ impl Widget for UllamaWidget {
                         need_paint = true;
                     }
                     BackgroundEvent::SpeechResult(text) => {
+                        self.prompt_edit.set_text(text.clone());
                         self.prompt = text;
                         self.prompt_focused = true;
                         self.status = "Voice captured — press Enter or edit".to_string();
@@ -2893,7 +2957,15 @@ impl Widget for UllamaWidget {
                                 .split('/')
                                 .next()
                                 .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(1);
+                                .unwrap_or(1)
+                                .clamp(1, harness::MAX_HARNESS_STEPS);
+                            if let Some(prev_start) = self.llm_round_start.replace(Instant::now())
+                                && step_num > self.llm_round
+                            {
+                                self.llm_round_timings_ms
+                                    .push(prev_start.elapsed().as_millis() as u64);
+                            }
+                            self.llm_round = step_num;
                             let tip = self.waiting_tip(step_num.saturating_sub(1)).to_string();
                             self.last_llm_status = tip.clone();
                             self.status = tip;
@@ -2902,7 +2974,7 @@ impl Widget for UllamaWidget {
                             self.last_llm_status = tip.clone();
                             self.status = tip;
                         } else if msg.starts_with("Fallback: asking ") {
-                            let tip = self.waiting_tip(1).to_string();
+                            let tip = format!("{} (fallback)", self.waiting_tip(self.llm_round.saturating_sub(1)));
                             self.last_llm_status = tip.clone();
                             self.status = tip;
                         } else {
@@ -2959,25 +3031,26 @@ impl Widget for UllamaWidget {
                     self.commit_model_rename();
                     return Ok(true);
                 }
-                '\x08' | '\x7f' => {
-                    self.rename_text.pop();
-                    if let Some(overlay) = self.overlay.as_mut() {
-                        overlay.set_rename_text(Some(self.rename_text.clone()));
-                    }
-                    return Ok(true);
-                }
-                '\x1b' => {
+                '⎋' | '\x1b' => {
                     self.cancel_model_rename();
                     return Ok(true);
                 }
-                ch if !ch.is_control() => {
-                    self.rename_text.push(*ch);
+                '\x08' | '\x7f' => {
+                    let _ = self.rename_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, &Event::Key('⌫'));
+                    self.rename_text = self.rename_edit.text().to_string();
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_rename_text(Some(self.rename_text.clone()));
                     }
                     return Ok(true);
                 }
-                _ => return Ok(true),
+                _ => {
+                    let _ = self.rename_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, event);
+                    self.rename_text = self.rename_edit.text().to_string();
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_rename_text(Some(self.rename_text.clone()));
+                    }
+                    return Ok(true);
+                }
             }
         }
         if let Event::Key(ch) = event
@@ -2988,20 +3061,21 @@ impl Widget for UllamaWidget {
                     self.submit_prompt();
                     return Ok(true);
                 }
-                '⌫' => {
-                    self.prompt.pop();
-                    return Ok(true);
-                }
-                '⎋' => {
+                '⎋' | '\x1b' => {
                     self.prompt_focused = false;
                     android_intent::hide_prompt_keyboard(&self.android_app);
                     return Ok(true);
                 }
-                c if !c.is_control() => {
-                    self.prompt.push(*c);
+                '\x08' | '\x7f' => {
+                    let _ = self.prompt_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, &Event::Key('⌫'));
+                    self.prompt = self.prompt_edit.text().to_string();
                     return Ok(true);
                 }
-                _ => {}
+                _ => {
+                    let _ = self.prompt_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, event);
+                    self.prompt = self.prompt_edit.text().to_string();
+                    return Ok(true);
+                }
             }
         }
 
@@ -3187,6 +3261,7 @@ impl Widget for UllamaWidget {
                         overlay.set_loading_model(Some(resolved_name.clone()));
                         overlay.set_submit_state(SubmitButtonState::Idle);
                     }
+                    self.sync_submit_visibility();
                     MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
                     THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
 
@@ -3263,16 +3338,31 @@ impl Widget for UllamaWidget {
             }
             if is_open
                 && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_log_detail_hit(position.x, position.y)
+            {
+                self.log_detail_level = self.log_detail_level.next();
+                let bars = match self.log_detail_level {
+                    harness::LogDetailLevel::Errors => 1,
+                    harness::LogDetailLevel::Summary => 2,
+                    harness::LogDetailLevel::Full => 3,
+                };
+                let (formatted, retry_error) = self.format_bug_view_text();
+                if let Some(overlay_mut) = self.overlay.as_mut() {
+                    overlay_mut.set_log_detail_bars(bars);
+                    overlay_mut.set_log_has_error(retry_error.is_some());
+                    overlay_mut.update_log_text(formatted);
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
                 && !self.llm_busy
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_log_high_retry_hit(position.x, position.y)
             {
                 let (_formatted, retry_error) = self.format_bug_view_text();
                 if let Some(error_detail) = retry_error {
-                    if let Some(overlay_mut) = self.overlay.as_mut() {
-                        overlay_mut.set_log_viewer(false, String::new());
-                        overlay_mut.set_log_has_error(false);
-                    }
                     let follow_up = format!(
                         "The previous code failed to compile/evaluate with this error:\n{error_detail}\n\n\
                          Think step by step carefully about the ulam syntax, types, variable scopes, and geometry before editing. \
@@ -3284,6 +3374,7 @@ impl Widget for UllamaWidget {
                         self.model_choice,
                         Some("high"),
                     );
+                    self.refresh_bug_view_if_open();
                 }
                 return Ok(true);
             }
@@ -3295,14 +3386,11 @@ impl Widget for UllamaWidget {
             {
                 let (_formatted, retry_error) = self.format_bug_view_text();
                 if let Some(error_detail) = retry_error {
-                    if let Some(overlay_mut) = self.overlay.as_mut() {
-                        overlay_mut.set_log_viewer(false, String::new());
-                        overlay_mut.set_log_has_error(false);
-                    }
                     let follow_up = format!(
                         "The previous code failed to compile/evaluate with this error:\n{error_detail}\nPlease fix it."
                     );
                     self.submit_request(follow_up, None);
+                    self.refresh_bug_view_if_open();
                 }
                 return Ok(true);
             }
@@ -3460,7 +3548,8 @@ impl Widget for UllamaWidget {
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    self.rename_text = stem;
+                    self.rename_text = stem.clone();
+                    self.rename_edit.set_text(stem);
                     self.rename_focused = true;
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_rename_text(Some(self.rename_text.clone()));
@@ -3870,12 +3959,30 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 speech_language: initial_speech_language,
                 conversation_histories: std::collections::HashMap::new(),
                 prompt: String::new(),
+                prompt_edit: ui::edit::Edit::new(
+                    ui::text::default_font(),
+                    ui::edit::Cow::Owned(ui::edit::Owned {
+                        text: String::new(),
+                        style: Vec::new(),
+                    }),
+                ),
                 prompt_focused: false,
                 rename_focused: false,
                 rename_text: String::new(),
+                rename_edit: ui::edit::Edit::new(
+                    ui::text::default_font(),
+                    ui::edit::Cow::Owned(ui::edit::Owned {
+                        text: String::new(),
+                        style: Vec::new(),
+                    }),
+                ),
                 ime_height_px: 0,
                 llm_busy: false,
                 llm_wait_start: None,
+                llm_round: 1,
+                llm_round_start: None,
+                llm_round_timings_ms: Vec::new(),
+                llm_estimated_round_ms: 8_000,
                 celebration_start: None,
                 celebrate_next_glb: false,
                 busy_model_path: None,
@@ -3883,6 +3990,8 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 pending_model_slug: None,
                 status: initial_status,
                 model_choice: openrouter::ModelChoice::Auto,
+                log_detail_level: harness::LogDetailLevel::Summary,
+                last_submitted_sha256: std::collections::HashMap::new(),
                 last_compile_error: None,
                 open_progress: 1.0,
                 target_open: 1.0,

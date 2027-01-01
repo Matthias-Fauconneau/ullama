@@ -506,6 +506,7 @@ mod tests {
         let (base_url, server) = spawn_mock_gemini_server("200 OK", response_json);
         let endpoint = format!("{base_url}/{PRIMARY_MODEL}:generateContent");
         let payload = GenerateContentRequest {
+            generation_config: None,
             system_instruction: SystemInstruction {
                 parts: vec![TextPart {
                     text: "system".to_string(),
