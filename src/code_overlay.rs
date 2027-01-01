@@ -39,10 +39,26 @@ fn spans_to_styles(spans: Vec<HighlightSpan>) -> Vec<Attribute<Style>> {
 
 pub const NEW_MODEL_ITEM: &str = "__new_model__";
 
+pub enum ThumbnailData {
+    Owned(Vec<u8>),
+    Mapped(Arc<memmap2::Mmap>),
+}
+
+impl std::ops::Deref for ThumbnailData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            ThumbnailData::Owned(bytes) => bytes.as_slice(),
+            ThumbnailData::Mapped(mmap) => &mmap[8..],
+        }
+    }
+}
+
 pub struct ModelThumbnail {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: ThumbnailData,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,8 +580,37 @@ impl CodeOverlay {
         self.compiling_thumbnails.remove(&name);
         self.failed_thumbnails.remove(&name);
         self.failed_thumbnail_reasons.remove(&name);
-        self.model_thumbnails
-            .insert(name, ModelThumbnail { width, height, rgba });
+        self.model_thumbnails.insert(
+            name,
+            ModelThumbnail {
+                width,
+                height,
+                rgba: ThumbnailData::Owned(rgba),
+            },
+        );
+        if self.model_picker_open || self.log_viewer_open {
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_thumbnail_mapped(
+        &mut self,
+        name: String,
+        width: u32,
+        height: u32,
+        mmap: Arc<memmap2::Mmap>,
+    ) {
+        self.compiling_thumbnails.remove(&name);
+        self.failed_thumbnails.remove(&name);
+        self.failed_thumbnail_reasons.remove(&name);
+        self.model_thumbnails.insert(
+            name,
+            ModelThumbnail {
+                width,
+                height,
+                rgba: ThumbnailData::Mapped(mmap),
+            },
+        );
         if self.model_picker_open || self.log_viewer_open {
             self.dirty = true;
         }

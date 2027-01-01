@@ -325,6 +325,12 @@ enum BackgroundEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    ThumbnailMapped {
+        name: String,
+        width: u32,
+        height: u32,
+        mmap: Arc<memmap2::Mmap>,
+    },
     ThumbnailCompiling {
         name: String,
     },
@@ -487,7 +493,7 @@ fn compile_ulam_source_to_glb_with_progress(
     const MOBILE_TRIANGLE_BUDGET: usize = 60_000;
     if surface.triangle_count() > MOBILE_TRIANGLE_BUDGET {
         let original_tris = surface.triangle_count();
-        match surface.simplify(0.0, MOBILE_TRIANGLE_BUDGET, 0.015, false) {
+        match surface.simplify(0.0, MOBILE_TRIANGLE_BUDGET, 0.05, false) {
             Ok(simplified) => {
                 log::info!(
                     "meshoptimizer-rs simplified {entry_name}: {original_tris} -> {} tris",
@@ -872,7 +878,7 @@ fn spawn_thumbnail_loader(
                                 .map(|value| value.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| name.clone());
                             // Ignore cached thumbnails older than the thumbnail renderer fix.
-                            const MIN_THUMBNAIL_CACHE_UNIX_SECS: u64 = 1798813498;
+                            const MIN_THUMBNAIL_CACHE_UNIX_SECS: u64 = 1798814442;
                             let cache_path = thumb_dir.join(format!("{stem}.rgba"));
                             let cache_is_fresh = std::fs::metadata(&cache_path)
                                 .and_then(|meta| meta.modified())
@@ -882,22 +888,23 @@ fn spawn_thumbnail_loader(
                                 })
                                 .is_some_and(|age| age.as_secs() >= MIN_THUMBNAIL_CACHE_UNIX_SECS);
 
-                            // Fast disk cache hit.
+                            // Fast zero-copy mmap disk cache hit.
                             if cache_is_fresh
-                                && let Ok(bytes) = std::fs::read(&cache_path)
-                                && bytes.len() >= 8
+                                && let Ok(file) = std::fs::File::open(&cache_path)
+                                && let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) }
+                                && mmap.len() >= 8
                             {
-                                let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                                let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                                let width = u32::from_le_bytes([mmap[0], mmap[1], mmap[2], mmap[3]]);
+                                let height = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
                                 let expected = (width as usize)
                                     .saturating_mul(height as usize)
                                     .saturating_mul(4);
-                                if width >= 256 && height >= 256 && bytes.len() == 8 + expected {
-                                    let _ = tx.send(BackgroundEvent::ThumbnailReady {
+                                if width >= 256 && height >= 256 && mmap.len() == 8 + expected {
+                                    let _ = tx.send(BackgroundEvent::ThumbnailMapped {
                                         name,
                                         width,
                                         height,
-                                        rgba: bytes[8..].to_vec(),
+                                        mmap: Arc::new(mmap),
                                     });
                                     let _ = ui::trigger(&worker_trigger);
                                     continue;
@@ -1945,7 +1952,10 @@ impl Widget for UllamaWidget {
                     cache_bytes.extend_from_slice(&width.to_le_bytes());
                     cache_bytes.extend_from_slice(&height.to_le_bytes());
                     cache_bytes.extend_from_slice(&rgba);
-                    let _ = std::fs::write(&cache_path, cache_bytes);
+                    let tmp_path = cache_path.with_extension("rgba.tmp");
+                    if std::fs::write(&tmp_path, cache_bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp_path, &cache_path);
+                    }
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_thumbnail(name, width, height, rgba);
                     }
@@ -2236,6 +2246,18 @@ impl Widget for UllamaWidget {
                     } => {
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_thumbnail(name, width, height, rgba);
+                            need_paint = true;
+                        }
+                        self.refresh_bug_view_if_open();
+                    }
+                    BackgroundEvent::ThumbnailMapped {
+                        name,
+                        width,
+                        height,
+                        mmap,
+                    } => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_thumbnail_mapped(name, width, height, mmap);
                             need_paint = true;
                         }
                         self.refresh_bug_view_if_open();
