@@ -164,6 +164,7 @@ pub struct CodeOverlay {
     loading_failed: bool,
     busy_model_name: Option<String>,
     calm_down_active: bool,
+    llm_waiting_phase: Option<f32>,
     speech_available: bool,
 }
 
@@ -235,6 +236,7 @@ impl CodeOverlay {
             loading_failed: false,
             busy_model_name: None,
             calm_down_active: false,
+            llm_waiting_phase: None,
             speech_available,
         }
     }
@@ -476,6 +478,18 @@ impl CodeOverlay {
         self.last_thumb_rebuild = None;
         self.dirty = true;
         self.hud_dirty = true;
+    }
+
+    pub fn set_llm_waiting_phase(&mut self, phase: Option<f32>) {
+        let changed = match (self.llm_waiting_phase, phase) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 0.01,
+            _ => true,
+        };
+        if changed {
+            self.llm_waiting_phase = phase;
+            self.hud_dirty = true;
+        }
     }
 
     pub fn set_calm_down_active(&mut self, active: bool) {
@@ -1022,6 +1036,53 @@ impl CodeOverlay {
                     draw_mic_button(&mut hud_img.as_mut(), mx0, py0, mx1, py1, pill_h, self.speech_available);
                 }
             }
+        }
+
+        if let Some(phase) = self.llm_waiting_phase {
+            let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
+            let button_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+            let bar_h = 14;
+            let bar_y0 = top_inset + button_size + 14;
+            let bar_y1 = bar_y0 + bar_h;
+            let margin = 48;
+            let bar_x0 = margin;
+            let bar_x1 = (view_size.x as i32 - margin).max(bar_x0 + 1);
+            let track_w = bar_x1 - bar_x0;
+            // Track background
+            fill_rounded_rect(
+                &mut hud_img.as_mut(),
+                bar_x0,
+                bar_y0,
+                bar_x1,
+                bar_y1,
+                bar_h / 2,
+                rgba8 {
+                    r: 32,
+                    g: 44,
+                    b: 64,
+                    a: 220,
+                },
+            );
+            // Smooth ping-pong gliding indicator so kids can wait patiently.
+            let seg_w = (track_w / 3).max(bar_h * 2).min(track_w);
+            let travel = (track_w - seg_w).max(0) as f32;
+            let t = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+            let sx0 = bar_x0 + (travel * t).round() as i32;
+            let sx1 = (sx0 + seg_w).min(bar_x1);
+            fill_rounded_rect(
+                &mut hud_img.as_mut(),
+                sx0,
+                bar_y0,
+                sx1,
+                bar_y1,
+                bar_h / 2,
+                rgba8 {
+                    r: 92,
+                    g: 175,
+                    b: 255,
+                    a: 255,
+                },
+            );
         }
 
         if self.calm_down_active {

@@ -1216,6 +1216,7 @@ struct UllamaWidget {
     prompt_focused: bool,
     ime_height_px: i32,
     llm_busy: bool,
+    llm_wait_start: Option<Instant>,
     busy_model_path: Option<PathBuf>,
     pending_model_slug: Option<String>,
     status: String,
@@ -1551,6 +1552,7 @@ impl UllamaWidget {
             return;
         };
         self.llm_busy = true;
+        self.llm_wait_start = Some(Instant::now());
         self.busy_model_path = Some(self.script_path.clone());
         if is_unnamed_new_model(&self.script_path) && self.pending_model_slug.is_none() {
             self.pending_model_slug = Some(slug_from_prompt(&prompt));
@@ -1570,6 +1572,7 @@ impl UllamaWidget {
         let tx = self.bg_tx.clone();
         let Ok(trigger) = self.trigger.try_clone() else {
             self.llm_busy = false;
+            self.llm_wait_start = None;
             self.busy_model_path = None;
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.set_busy_model(None);
@@ -1969,6 +1972,19 @@ impl Widget for UllamaWidget {
                 let _ = ui::trigger(&self.trigger);
             }
         }
+        if self.llm_busy {
+            let start = *self.llm_wait_start.get_or_insert_with(Instant::now);
+            let phase = (start.elapsed().as_secs_f32() / 1.8).fract();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_llm_waiting_phase(Some(phase));
+            }
+            let _ = ui::trigger(&self.trigger);
+        } else {
+            self.llm_wait_start = None;
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_llm_waiting_phase(None);
+            }
+        }
         if self.model_matches_script {
             self.viewer
                 .paint(context, commands, target.clone(), size, offset)?;
@@ -2120,6 +2136,7 @@ impl Widget for UllamaWidget {
                     }
                     BackgroundEvent::TurnFinished => {
                         self.llm_busy = false;
+                        self.llm_wait_start = None;
                         if let Some(old_path) = self.busy_model_path.take()
                             && let Some(slug) = self.pending_model_slug.take()
                             && is_unnamed_new_model(&old_path)
@@ -3057,6 +3074,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 prompt_focused: false,
                 ime_height_px: 0,
                 llm_busy: false,
+                llm_wait_start: None,
                 busy_model_path: None,
                 pending_model_slug: None,
                 status: initial_status,
