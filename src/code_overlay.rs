@@ -134,6 +134,7 @@ pub struct CodeOverlay {
     wireframe_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     submit_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
     language_rect: [i32; 4],  // [x0, y0, x1, y1] in screen coordinates
+    code_toggle_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     speech_language: SpeechLanguage,
     submit_state: SubmitButtonState,
     status_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
@@ -206,6 +207,7 @@ impl CodeOverlay {
             wireframe_rect: [0, 0, 0, 0],
             submit_rect: [0, 0, 0, 0],
             language_rect: [0, 0, 0, 0],
+            code_toggle_rect: [0, 0, 0, 0],
             speech_language: SpeechLanguage::English,
             submit_state: SubmitButtonState::Idle,
             status_rect: [0, 0, 0, 0],
@@ -373,6 +375,17 @@ impl CodeOverlay {
             && x <= self.view_mode_rect[2] + pad
             && y >= self.view_mode_rect[1] - pad
             && y <= self.view_mode_rect[3] + pad
+    }
+
+    pub fn is_code_toggle_hit(&self, x: i32, y: i32) -> bool {
+        if self.code_toggle_rect[2] <= self.code_toggle_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.code_toggle_rect[0] - pad
+            && x <= self.code_toggle_rect[2] + pad
+            && y >= self.code_toggle_rect[1] - pad
+            && y <= self.code_toggle_rect[3] + pad
     }
 
     pub fn is_language_hit(&self, x: i32, y: i32) -> bool {
@@ -843,6 +856,7 @@ impl CodeOverlay {
         self.wireframe_rect = [0, 0, 0, 0];
         self.submit_rect = [0, 0, 0, 0];
         self.language_rect = [0, 0, 0, 0];
+        self.code_toggle_rect = [0, 0, 0, 0];
         self.hud_prompt_rect = [0, 0, 0, 0];
         self.hud_mic_rect = [0, 0, 0, 0];
         self.hud_camera_rect = [0, 0, 0, 0];
@@ -856,7 +870,7 @@ impl CodeOverlay {
             let by0 = top_inset;
             let by1 = by0 + button_size;
 
-            // Language selector pill in the top-left corner (EN / FR / DE / ES).
+            // Language selector pill and one-tap code overlay toggle in top-left corner.
             if !self.log_viewer_open {
                 let lang_x0 = 36;
                 let lang_x1 = lang_x0 + button_size;
@@ -871,6 +885,21 @@ impl CodeOverlay {
                     button_radius,
                     self.speech_language,
                 );
+                if !self.model_picker_open {
+                    let code_x0 = lang_x1 + gap;
+                    let code_x1 = code_x0 + button_size;
+                    self.code_toggle_rect = [code_x0, by0, code_x1, by1];
+                    draw_code_toggle_button(
+                        &mut hud_img.as_mut(),
+                        view_size,
+                        code_x0,
+                        by0,
+                        code_x1,
+                        by1,
+                        button_radius,
+                        overlay_open,
+                    );
+                }
             }
 
             // Bug icon button appears when the code overlay is open.
@@ -2782,6 +2811,68 @@ fn blit_thumbnail(
             };
         }
     }
+}
+
+fn draw_code_toggle_button(
+    target: &mut Image<&mut [rgba8]>,
+    view_size: size,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    is_open: bool,
+) {
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 4,
+        x1,
+        y1 + 4,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let bg = if is_open {
+        rgba8 {
+            r: 56,
+            g: 132,
+            b: 244,
+            a: 245,
+        }
+    } else {
+        rgba8 {
+            r: 28,
+            g: 36,
+            b: 50,
+            a: 240,
+        }
+    };
+    fill_rounded_rect(target, x0, y0, x1, y1, radius, bg);
+    let font = text::default_font();
+    let label_px = (((x1 - x0) * 32) / 100).clamp(22, 48) as u32;
+    let label_scale = Ratio {
+        num: label_px,
+        div: font[0].units_per_em() as u32,
+    };
+    let label = if is_open { "3D" } else { "<>" };
+    let approx_w = (label_px as i32 * 6) / 10;
+    let label_x = (x0 + x1 - approx_w * 2) / 2;
+    let label_y = y0 + (y1 - y0 - label_px as i32) / 2;
+    let mut label_view = text::text(label);
+    label_view.paint(
+        target.as_mut(),
+        view_size,
+        label_scale,
+        xy {
+            x: label_x / label_scale,
+            y: label_y / label_scale,
+        },
+    );
 }
 
 fn draw_language_button(

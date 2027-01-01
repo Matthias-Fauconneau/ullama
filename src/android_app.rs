@@ -2392,6 +2392,26 @@ impl Widget for UllamaWidget {
         {
             if *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_code_toggle_hit(position.x, position.y)
+            {
+                let next_open = !is_open;
+                self.target_open = if next_open { 1.0 } else { 0.0 };
+                if !next_open {
+                    self.prompt_focused = false;
+                    android_intent::hide_prompt_keyboard(&self.android_app);
+                    if let Some(overlay) = self.overlay.as_mut()
+                        && overlay.is_model_picker_open()
+                    {
+                        overlay.set_model_picker(false, Vec::new(), String::new());
+                    }
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
+                }
+                self.last_anim_time = Some(Instant::now());
+                return Ok(true);
+            }
+            if *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_language_hit(position.x, position.y)
             {
                 self.speech_language = self.speech_language.next();
