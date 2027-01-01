@@ -54,7 +54,8 @@ mkdir -p "$APK_DIR/lib/arm64-v8a"
 
 if command -v javac >/dev/null 2>&1; then
     javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
-        java/io/github/matthias_fauconneau/ullama/UllamaActivity.java
+        java/io/github/matthias_fauconneau/ullama/UllamaActivity.java \
+        java/io/github/matthias_fauconneau/ullama/UllamaDocumentsProvider.java
     "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
         $(find "$CLASSES_DIR" -name '*.class')
     DEX_PATH="$DEX_DIR/classes.dex"
