@@ -36,6 +36,7 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-gentoo}"
 
 BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CLASSES_DIR="target/java-classes"
 DEX_DIR="target/java-dex"
 APK="target/debug/apk/ullama.apk"
@@ -43,6 +44,7 @@ ALIGNED_APK="target/debug/apk/ullama-aligned.apk"
 MANIFEST_SRC="target/debug/apk/AndroidManifest.xml"
 PATCHED_MANIFEST="target/debug/apk/AndroidManifest-patched.xml"
 MANIFEST_APK="target/debug/apk/manifest-only.apk"
+STRIPPED_SO="target/debug/apk/libullama-stripped.so"
 KEYSTORE="${HOME}/.android/debug.keystore"
 
 mkdir -p "$CLASSES_DIR" "$DEX_DIR"
@@ -83,29 +85,36 @@ with open(dst_path, "w", encoding="utf-8") as handle:
     handle.write(manifest)
 PY
 
-rm -f "$MANIFEST_APK"
+rm -f "$MANIFEST_APK" "$STRIPPED_SO"
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$PATCHED_MANIFEST" -o "$MANIFEST_APK"
 
-python3 - "$APK" "$DEX_DIR/classes.dex" "$MANIFEST_APK" <<'PY'
+cp "target/aarch64-linux-android/debug/libullama.so" "$STRIPPED_SO"
+"$NDK_BIN/llvm-strip" --strip-unneeded "$STRIPPED_SO"
+
+python3 - "$APK" "$DEX_DIR/classes.dex" "$MANIFEST_APK" "$STRIPPED_SO" <<'PY'
 import os, sys, zipfile
-apk_path, dex_path, manifest_apk_path = sys.argv[1], sys.argv[2], sys.argv[3]
+apk_path, dex_path, manifest_apk_path, stripped_so_path = sys.argv[1:5]
 with open(dex_path, "rb") as handle:
     dex_bytes = handle.read()
 with zipfile.ZipFile(manifest_apk_path, "r") as mzin:
     manifest_bytes = mzin.read("AndroidManifest.xml")
+with open(stripped_so_path, "rb") as handle:
+    so_bytes = handle.read()
 tmp = apk_path + ".tmp"
 with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
     for item in zin.infolist():
         if (
-            item.filename in ("classes.dex", "AndroidManifest.xml")
+            item.filename in ("classes.dex", "AndroidManifest.xml", "lib/arm64-v8a/libullama.so")
             or item.filename.startswith("META-INF/")
         ):
             continue
         zout.writestr(item, zin.read(item.filename))
     zout.writestr("AndroidManifest.xml", manifest_bytes, compress_type=zipfile.ZIP_DEFLATED)
     zout.writestr("classes.dex", dex_bytes, compress_type=zipfile.ZIP_DEFLATED)
+    zout.writestr("lib/arm64-v8a/libullama.so", so_bytes, compress_type=zipfile.ZIP_DEFLATED)
 os.replace(tmp, apk_path)
 PY
+rm -f "$STRIPPED_SO"
 
 rm -f "$ALIGNED_APK"
 "$BUILD_TOOLS/zipalign" -f -p 4 "$APK" "$ALIGNED_APK"
