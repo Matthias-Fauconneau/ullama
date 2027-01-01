@@ -98,9 +98,9 @@ adb -s 192.168.240.112:5555 shell ime set com.android.inputmethod.latin/.LatinIM
 ### Examples Discovery (`build.rs`)
 At build time, [build.rs](build.rs) automatically discovers `.ulam` examples without copying them into git:
 1. `ULAM_EXAMPLES_DIR` (if set)
-2. `../iso-hex-renderer/ulam/examples` (local sibling checkout)
-3. `$CARGO_HOME/git/checkouts/ulam-*/*/examples`
-4. Fallback to tracked `src/examples/`
+2. `$CARGO_HOME/git/checkouts/ulam-*/<revision pinned in Cargo.lock>/examples`
+
+The build fails if neither exists (run `cargo fetch`). Nothing is copied into git; bundled files are not written to the device either — `ExampleLibrary::load_source` reads them from the embedded copy.
 
 Examples are sorted **oldest-first** (filename tie-breaker) so adding new examples appends at the end and preserves LLM KV-cache prefixes.
 

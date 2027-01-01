@@ -3,3 +3,4 @@ Cargo.lock
 *.jks
 *.keystore
 relay/.wrangler/
+.cargo/local.toml

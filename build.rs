@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
-    println!("cargo:rerun-if-changed=src/examples");
     println!("cargo:rerun-if-env-changed=ULAM_EXAMPLES_DIR");
 
     let manifest_directory =
@@ -14,21 +13,14 @@ fn main() {
     let out_directory = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let mut examples: BTreeMap<String, PathBuf> = BTreeMap::new();
 
-    // Always include tracked fallback examples first.
-    collect_ulam_files(&manifest_directory.join("src/examples"), &mut examples);
-
-    // Override/extend with the full ulam examples directory when available.
-    if let Some(ulam_examples_directory) = find_ulam_examples_directory(&manifest_directory) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            ulam_examples_directory.display()
-        );
-        collect_ulam_files(&ulam_examples_directory, &mut examples);
-    } else {
-        println!(
-            "cargo:warning=Could not locate full ulam examples directory; using tracked src/examples fallback"
-        );
-    }
+    let ulam_examples_directory = find_ulam_examples_directory(&manifest_directory).unwrap_or_else(|| {
+        panic!(
+            "could not find the ulam examples: expected $CARGO_HOME/git/checkouts/ulam-*/<Cargo.lock revision>/examples \
+             (run `cargo fetch`) or set ULAM_EXAMPLES_DIR"
+        )
+    });
+    println!("cargo:rerun-if-changed={}", ulam_examples_directory.display());
+    collect_ulam_files(&ulam_examples_directory, &mut examples);
 
     // Sort oldest-first (tie-break by name) so adding new examples appends at the
     // end and preserves the shared LLM KV-cache prefix.
@@ -56,7 +48,15 @@ fn main() {
     let output_path = out_directory.join("bundled_examples.rs");
     fs::write(&output_path, generated).expect("failed to write generated bundled_examples.rs");
 
-    let cache_version = compute_cache_version(&manifest_directory);
+    let mut cache_version = compute_cache_version(&manifest_directory);
+    // A locally patched `ulam` (path dependency) has no pinned revision in Cargo.lock:
+    // key the cache on the newest modification time of its sources instead.
+    if let Some(ulam_source_directory) = ulam_examples_directory.parent().map(|root| root.join("src")) {
+        println!("cargo:rerun-if-changed={}", ulam_source_directory.display());
+        if locked_ulam_revision(&manifest_directory).is_none() {
+            cache_version.push_str(&format!("|local-{}", newest_modification_seconds(&ulam_source_directory)));
+        }
+    }
     println!("cargo:rustc-env=ULLAMA_CACHE_VERSION={cache_version}");
 }
 
@@ -99,6 +99,26 @@ fn compute_cache_version(manifest_directory: &Path) -> String {
     format!("{package_version}|{ulam_entry}")
 }
 
+/// Revision of the `ulam` git dependency pinned in `Cargo.lock`.
+fn locked_ulam_revision(manifest_directory: &Path) -> Option<String> {
+    let contents = fs::read_to_string(manifest_directory.join("Cargo.lock")).ok()?;
+    let mut in_ulam = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            in_ulam = false;
+        } else if trimmed == r#"name = "ulam""# {
+            in_ulam = true;
+        } else if in_ulam
+            && let Some(source) = trimmed.strip_prefix("source = ")
+        {
+            return source.trim_matches('"').rsplit('#').next().map(str::to_string);
+        }
+    }
+    None
+}
+
+/// Examples of the exact `ulam` revision locked in `Cargo.lock`, read from cargo's git checkout.
 fn find_ulam_examples_directory(manifest_directory: &Path) -> Option<PathBuf> {
     if let Ok(explicit_directory) = env::var("ULAM_EXAMPLES_DIR") {
         let candidate = PathBuf::from(explicit_directory);
@@ -107,42 +127,22 @@ fn find_ulam_examples_directory(manifest_directory: &Path) -> Option<PathBuf> {
         }
     }
 
-    let sibling_checkout = manifest_directory.join("../iso-hex-renderer/ulam/examples");
-    if has_ulam_files(&sibling_checkout) {
-        return Some(sibling_checkout);
-    }
-
+    let revision = locked_ulam_revision(manifest_directory)?;
+    let short_revision = &revision[..revision.len().min(7)];
     let cargo_home = env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))?;
-    let git_checkouts_directory = cargo_home.join("git/checkouts");
-    let checkout_entries = fs::read_dir(git_checkouts_directory).ok()?;
-
-    let mut best_candidate: Option<(std::time::SystemTime, PathBuf)> = None;
+    let checkout_entries = fs::read_dir(cargo_home.join("git/checkouts")).ok()?;
     for checkout_entry in checkout_entries.flatten() {
-        let checkout_name = checkout_entry.file_name().to_string_lossy().into_owned();
-        if !checkout_name.starts_with("ulam-") {
+        if !checkout_entry.file_name().to_string_lossy().starts_with("ulam-") {
             continue;
         }
-        let Ok(revision_entries) = fs::read_dir(checkout_entry.path()) else {
-            continue;
-        };
-        for revision_entry in revision_entries.flatten() {
-            let candidate = revision_entry.path().join("examples");
-            if !has_ulam_files(&candidate) {
-                continue;
-            }
-            let modified_time = fs::metadata(&candidate)
-                .and_then(|metadata| metadata.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            match &best_candidate {
-                Some((best_time, _)) if modified_time <= *best_time => {}
-                _ => best_candidate = Some((modified_time, candidate)),
-            }
+        let candidate = checkout_entry.path().join(short_revision).join("examples");
+        if has_ulam_files(&candidate) {
+            return Some(candidate);
         }
     }
-
-    best_candidate.map(|(_time, path)| path)
+    None
 }
 
 fn has_ulam_files(directory: &Path) -> bool {
@@ -176,4 +176,25 @@ fn collect_ulam_files(directory: &Path, examples: &mut BTreeMap<String, PathBuf>
 
 fn escape_rust_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn newest_modification_seconds(directory: &Path) -> u64 {
+    let mut newest = 0;
+    let Ok(entries) = fs::read_dir(directory) else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let seconds = if path.is_dir() {
+            newest_modification_seconds(&path)
+        } else {
+            fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_secs())
+        };
+        newest = newest.max(seconds);
+    }
+    newest
 }

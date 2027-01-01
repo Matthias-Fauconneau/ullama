@@ -7,6 +7,9 @@ use serde::Serialize;
 
 use crate::bundled_examples::BUNDLED_EXAMPLES;
 
+/// Subdirectory of the data directory holding trashed models (hidden from the picker).
+pub const TRASH_DIR_NAME: &str = "trash";
+
 pub const MAX_HARNESS_STEPS: usize = 8;
 pub const HARNESS_STEP_OPTIONS: [usize; 4] = [4, 6, 8, 12];
 const MAX_HARNESS_STEPS_FILE: &str = "max_harness_steps.txt";
@@ -1085,8 +1088,13 @@ impl ExampleLibrary {
     pub fn list_runnable_names(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut runnable = Vec::new();
+        let trash_directory = self.script_directory.as_ref().map(|directory| directory.join(TRASH_DIR_NAME));
         for name in self.list_local_names().into_iter().chain(self.list_bundled_names()) {
             if !seen.insert(name.clone()) {
+                continue;
+            }
+            // Models moved to `trash/` are hidden from the picker (restore by moving them out).
+            if trash_directory.as_ref().is_some_and(|trash| trash.join(&name).exists()) {
                 continue;
             }
             if let Some((_resolved, source)) = self.load_source(&name)

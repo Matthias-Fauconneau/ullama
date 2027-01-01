@@ -45,16 +45,6 @@ trap 'rm -rf "${STAGE_DIR}"' EXIT
 echo "Staging examples from: ${EXAMPLES_DIR}"
 cp -p "${EXAMPLES_DIR}"/*.ulam "${STAGE_DIR}/"
 
-# Overlay tracked src/examples/*.ulam only when newer than the checkout copy.
-for local_file in "${REPO_ROOT}"/src/examples/*.ulam; do
-    [[ -f "${local_file}" ]] || continue
-    name="$(basename "${local_file}")"
-    if [[ ! -f "${STAGE_DIR}/${name}" || "${local_file}" -nt "${STAGE_DIR}/${name}" ]]; then
-        echo "Overlaying newer local file: ${name}"
-        cp -p "${local_file}" "${STAGE_DIR}/${name}"
-    fi
-done
-
 count="$(ls -1 "${STAGE_DIR}"/*.ulam | wc -l)"
 echo "Uploading ${count} .ulam examples to ${RELAY_USER}@${RELAY_HOST}:${REMOTE_DIR} ..."
 

@@ -218,6 +218,7 @@ pub struct CodeOverlay {
     cached_code_top: i32,
     cached_text_left: i32,
     model_name_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
+    trash_rect: [i32; 4],      // [x0, y0, x1, y1] in panel coordinates
     rename_text: Option<String>,
     cached_size: size,
     cached_scroll_y: i32,
@@ -325,6 +326,7 @@ impl CodeOverlay {
             cached_code_top: 0,
             cached_text_left: 0,
             model_name_rect: [0, 0, 0, 0],
+            trash_rect: [0, 0, 0, 0],
             rename_text: None,
             cached_size: xy { x: 0, y: 0 },
             cached_scroll_y: 0,
@@ -461,6 +463,34 @@ impl CodeOverlay {
             && local_x <= self.model_name_rect[2] + pad
             && y >= self.model_name_rect[1] - pad
             && y <= self.model_name_rect[3] + pad
+    }
+
+    pub fn is_trash_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if open_progress <= 0.5
+            || self.model_picker_open
+            || self.log_viewer_open
+            || self.rename_text.is_some()
+            || self.trash_rect[2] <= self.trash_rect[0]
+        {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let pad = 12;
+        local_x >= self.trash_rect[0] - pad
+            && local_x <= self.trash_rect[2] + pad
+            && y >= self.trash_rect[1] - pad
+            && y <= self.trash_rect[3] + pad
+    }
+
+    pub fn remove_thumbnail(&mut self, name: &str) {
+        self.model_thumbnails.remove(name);
+        self.thumbnail_slots.remove(name);
+        self.dirty_thumbnails.remove(name);
+        self.compiling_thumbnails.remove(name);
+        self.failed_thumbnails.remove(name);
+        self.failed_thumbnail_reasons.remove(name);
+        self.model_items.retain(|item| item != name);
+        self.dirty = true;
     }
 
     pub fn rename_thumbnail(&mut self, old_name: &str, new_name: &str) {
@@ -1839,6 +1869,7 @@ impl CodeOverlay {
         self.status_rect = [0, 0, 0, 0];
         self.selected_error_popup_rect = [0, 0, 0, 0];
         self.model_name_rect = [0, 0, 0, 0];
+        self.trash_rect = [0, 0, 0, 0];
         if expanded_prompt {
             // Full-screen clean dark backdrop replacing the code panel, handle tab, and "+" button.
             // The 3D viewer remains slightly visible underneath.
@@ -3033,8 +3064,10 @@ impl CodeOverlay {
                     };
                     let icon_space = if is_renaming { 0 } else { (header_h * 3) / 5 };
                     let pill_x0 = text_left;
+                    // Reserve room for the trash button to the right of the name pill.
+                    let trash_space = if is_renaming { 0 } else { header_h + 20 };
                     let pill_w = ((label.chars().count() as i32 * approx_char_w) + 36 + icon_space)
-                        .clamp(120, (view_size.x as i32 - text_left - 36).max(120));
+                        .clamp(120, (view_size.x as i32 - text_left - 36 - trash_space).max(120));
                     let pill_x1 = pill_x0 + pill_w;
                     let pill_y0 = header_y0;
                     let pill_y1 = pill_y0 + header_h;
@@ -3133,6 +3166,37 @@ impl CodeOverlay {
                         );
                     }
                     self.model_name_rect = [pill_x0, pill_y0, pill_x1, pill_y1];
+                    if !is_renaming {
+                        let trash_x0 = pill_x1 + 20;
+                        let trash_x1 = trash_x0 + header_h;
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            trash_x0,
+                            pill_y0,
+                            trash_x1,
+                            pill_y1,
+                            header_h / 2,
+                            rgba8 {
+                                r: 70,
+                                g: 40,
+                                b: 44,
+                                a: 245,
+                            },
+                        );
+                        draw_trash_icon(
+                            &mut img.as_mut(),
+                            (trash_x0 + trash_x1) / 2,
+                            (pill_y0 + pill_y1) / 2,
+                            (header_h / 4).max(8),
+                            rgba8 {
+                                r: 255,
+                                g: 170,
+                                b: 170,
+                                a: 240,
+                            },
+                        );
+                        self.trash_rect = [trash_x0, pill_y0, trash_x1, pill_y1];
+                    }
                 }
             }
         }
@@ -4884,6 +4948,22 @@ fn draw_pencil_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color
     let ox = ex - r / 3;
     let oy = ey + r / 3;
     draw_line(target, ox - r / 4, oy - r / 4, ox + r / 4, oy + r / 4, stroke * 0.9, color);
+}
+
+fn draw_trash_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let r = r.max(6);
+    let stroke = (r as f32 * 0.2).max(2.0);
+    // Lid with handle.
+    draw_line(target, cx - r, cy - r * 2 / 3, cx + r, cy - r * 2 / 3, stroke, color);
+    draw_line(target, cx - r / 3, cy - r, cx + r / 3, cy - r, stroke, color);
+    // Tapered can body.
+    let top = cy - r / 2;
+    let bottom = cy + r;
+    draw_line(target, cx - r * 3 / 4, top, cx - r / 2, bottom, stroke, color);
+    draw_line(target, cx + r * 3 / 4, top, cx + r / 2, bottom, stroke, color);
+    draw_line(target, cx - r / 2, bottom, cx + r / 2, bottom, stroke, color);
+    // Ribs.
+    draw_line(target, cx, top + r / 4, cx, bottom - r / 4, stroke * 0.8, color);
 }
 
 fn draw_squiggle(target: &mut OverlaySurface, x0: i32, x1: i32, y_base: i32, color: rgba8) {

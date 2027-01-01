@@ -1,0 +1,14 @@
+# Copy to .cargo/local.toml (gitignored) to build against local checkouts of
+# ulam, viewer and ui instead of the pinned git revisions.
+[patch."https://github.com/Matthias-Fauconneau/ulam"]
+ulam = { path = "/srv/code/iso-hex-renderer/ulam" }
+
+[patch."https://github.com/Matthias-Fauconneau/viewer"]
+viewer = { path = "/srv/code/iso-hex-renderer/ulam/viewer" }
+
+[patch."https://github.com/Matthias-Fauconneau/ui"]
+ui = { path = "/srv/code/iso-hex-renderer/ulam/viewer/ui" }
+
+# build.rs bundles examples from here (otherwise: the Cargo.lock-pinned checkout).
+[env]
+ULAM_EXAMPLES_DIR = "/srv/code/iso-hex-renderer/ulam/examples"

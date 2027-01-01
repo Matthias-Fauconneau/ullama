@@ -363,6 +363,58 @@ fn bundled_example_source(name: &str) -> Option<&'static str> {
         .map(|(_, source)| *source)
 }
 
+const PRISTINE_MANIFEST_NAME: &str = ".pristine_examples.json";
+
+fn load_pristine_manifest(data_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(data_dir.join(PRISTINE_MANIFEST_NAME))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_pristine_manifest(data_dir: &Path, manifest: &std::collections::BTreeMap<String, String>) {
+    if let Ok(raw) = serde_json::to_string_pretty(manifest) {
+        let _ = std::fs::write(data_dir.join(PRISTINE_MANIFEST_NAME), raw);
+    }
+}
+
+/// Copies a bundled example to the data directory (the compiler reads scripts from disk)
+/// and remembers its hash so the copy can be recognised as unedited later.
+fn write_pristine_example_copy(data_dir: &Path, name: &str, source: &str) -> std::io::Result<()> {
+    std::fs::write(data_dir.join(name), source)?;
+    let mut manifest = load_pristine_manifest(data_dir);
+    manifest.insert(name.to_string(), relay_examples::sha256_hex(source.as_bytes()));
+    save_pristine_manifest(data_dir, &manifest);
+    Ok(())
+}
+
+/// Deletes copies of bundled examples that were never edited, so they are re-copied from the
+/// current embedded version on next open instead of going stale. Edited copies are kept
+/// (and stop being tracked).
+///
+/// One-time migration: builds before `.pristine_examples.json` existed copied examples
+/// without tracking them, and every such copy found on the development devices was verified
+/// to be unedited. On the first run with the manifest absent, those legacy copies of bundled
+/// examples are removed.
+fn remove_unedited_example_copies(data_dir: &Path) {
+    let first_run_with_tracking = !data_dir.join(PRISTINE_MANIFEST_NAME).exists();
+    let mut manifest = load_pristine_manifest(data_dir);
+    for (name, recorded_hash) in std::mem::take(&mut manifest) {
+        let path = data_dir.join(&name);
+        if let Ok(current) = std::fs::read(&path)
+            && relay_examples::sha256_hex(&current) == recorded_hash
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if first_run_with_tracking {
+        for (name, _source) in crate::bundled_examples::BUNDLED_EXAMPLES {
+            let _ = std::fs::remove_file(data_dir.join(name));
+        }
+    }
+    save_pristine_manifest(data_dir, &manifest);
+}
+
 /// Prepares the data directory.
 ///
 /// Unedited bundled files (`common.ulam`, examples) are never copied to disk: they are
@@ -384,11 +436,13 @@ fn prepare_data_directory(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf
         std::fs::write(&cube_path, CUBE_GLTF)?;
     }
 
+    remove_unedited_example_copies(&dir);
+
     let initial_script_path = dir.join("dna.ulam");
     if !initial_script_path.exists()
         && let Some(source) = bundled_example_source("dna.ulam")
     {
-        std::fs::write(&initial_script_path, source)?;
+        write_pristine_example_copy(&dir, "dna.ulam", source)?;
     }
 
     Ok((dir, cube_path, initial_script_path))
@@ -1784,6 +1838,60 @@ impl UllamaWidget {
                 self.status = format!("Rename failed: {err}");
             }
         }
+    }
+
+    /// Moves the open model to `trash/` (recoverable from the Files app), which hides it
+    /// from the picker, drops its cached GLB/thumbnail, and reopens the picker.
+    fn trash_active_model(&mut self) {
+        if self.llm_busy && self.busy_model_path.as_ref() == Some(&self.script_path) {
+            self.status = "Busy: wait for the model to finish".to_string();
+            return;
+        }
+        let Some(name) = self
+            .script_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let trash_directory = self.data_dir.join(harness::TRASH_DIR_NAME);
+        if let Err(err) = std::fs::create_dir_all(&trash_directory) {
+            self.status = format!("Trash failed: {err}");
+            return;
+        }
+        let trash_path = trash_directory.join(&name);
+        let moved = if self.script_path.is_file() {
+            std::fs::rename(&self.script_path, &trash_path)
+        } else {
+            // Bundled/relay example without a local copy: keep its source in the trash.
+            let source = ExampleLibrary::new(Some(self.data_dir.clone()))
+                .load_source(&name)
+                .map(|(_resolved, source)| source)
+                .unwrap_or_default();
+            std::fs::write(&trash_path, source)
+        };
+        if let Err(err) = moved {
+            log::warn!("Failed to trash {}: {err}", self.script_path.display());
+            self.status = format!("Trash failed: {err}");
+            return;
+        }
+        log::info!("Trashed model {} -> {}", self.script_path.display(), trash_path.display());
+        for extension in ["glb", "glb.sha256"] {
+            let _ = std::fs::remove_file(self.script_path.with_extension(extension));
+        }
+        let cached_glb = cached_glb_path(&self.data_dir, &name);
+        let _ = std::fs::remove_file(glb_hash_sidecar_path(&cached_glb));
+        let _ = std::fs::remove_file(&cached_glb);
+        if let Some(stem) = self.script_path.file_stem().and_then(|stem| stem.to_str()) {
+            let _ = std::fs::remove_file(self.data_dir.join("thumbnails").join(format!("{stem}.rgba")));
+        }
+        self.conversation_histories.remove(&self.script_path);
+        self.cached_runnable_names = None;
+        self.cached_part_assemblies = None;
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.remove_thumbnail(&name);
+        }
+        self.open_model_picker();
     }
 
     fn open_model_picker(&mut self) {
@@ -3294,7 +3402,7 @@ impl Widget for UllamaWidget {
                 if let Some((resolved_name, source)) = library.load_source(&selected_name) {
                     let target_path = self.data_dir.join(&resolved_name);
                     if !target_path.exists() {
-                        let _ = std::fs::write(&target_path, &source);
+                        let _ = write_pristine_example_copy(&self.data_dir, &resolved_name, &source);
                     }
                     self.script_path = target_path.clone();
                     self.model_matches_script = false;
@@ -3610,6 +3718,14 @@ impl Widget for UllamaWidget {
                     THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
                 }
                 self.last_anim_time = Some(Instant::now());
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_trash_hit(size, self.open_progress, position.x, position.y)
+            {
+                self.trash_active_model();
                 return Ok(true);
             }
             if is_open
