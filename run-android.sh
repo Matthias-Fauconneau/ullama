@@ -57,6 +57,7 @@ javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
     $(find "$CLASSES_DIR" -name '*.class')
 
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384" \
 cargo apk build --target aarch64-linux-android
 
 python3 - "$MANIFEST_SRC" "$PATCHED_MANIFEST" <<'PY'
