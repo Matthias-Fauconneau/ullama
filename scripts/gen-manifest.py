@@ -93,6 +93,17 @@ manifest = f'''<?xml version="1.0" encoding="utf-8"?>
 
         </activity>
 
+        <provider
+            android:name="io.github.matthias_fauconneau.ullama.UllamaDocumentsProvider"
+            android:authorities="io.github.matthias_fauconneau.ullama.documents"
+            android:grantUriPermissions="true"
+            android:exported="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+
     </application>
 </manifest>
 '''

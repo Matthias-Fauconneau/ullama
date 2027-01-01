@@ -146,9 +146,10 @@ jobs:
           mkdir -p "$CLASSES_DIR" "$DEX_DIR" target/debug/apk
           rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/*
 
-          # 1. Compile the Java activity -> .class
+          # 1. Compile the Java activity & documents provider -> .class
           javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
-            java/io/github/matthias_fauconneau/ullama/UllamaActivity.java
+            java/io/github/matthias_fauconneau/ullama/UllamaActivity.java \
+            java/io/github/matthias_fauconneau/ullama/UllamaDocumentsProvider.java
 
           # 2. Dex the classes -> classes.dex
           "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
