@@ -46,6 +46,52 @@ pub struct ModelThumbnail {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechLanguage {
+    English,
+    French,
+    German,
+    Spanish,
+}
+
+impl SpeechLanguage {
+    pub fn bcp47(self) -> &'static str {
+        match self {
+            SpeechLanguage::English => "en-US",
+            SpeechLanguage::French => "fr-FR",
+            SpeechLanguage::German => "de-DE",
+            SpeechLanguage::Spanish => "es-ES",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            SpeechLanguage::English => "EN",
+            SpeechLanguage::French => "FR",
+            SpeechLanguage::German => "DE",
+            SpeechLanguage::Spanish => "ES",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SpeechLanguage::English => SpeechLanguage::French,
+            SpeechLanguage::French => SpeechLanguage::German,
+            SpeechLanguage::German => SpeechLanguage::Spanish,
+            SpeechLanguage::Spanish => SpeechLanguage::English,
+        }
+    }
+
+    pub fn from_bcp47(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fr" | "fr-fr" => SpeechLanguage::French,
+            "de" | "de-de" => SpeechLanguage::German,
+            "es" | "es-es" => SpeechLanguage::Spanish,
+            _ => SpeechLanguage::English,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitButtonState {
     Idle,
     Uploading,
@@ -87,6 +133,8 @@ pub struct CodeOverlay {
     view_mode_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     wireframe_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     submit_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
+    language_rect: [i32; 4],  // [x0, y0, x1, y1] in screen coordinates
+    speech_language: SpeechLanguage,
     submit_state: SubmitButtonState,
     status_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
     render_mode: RenderMode,
@@ -156,6 +204,8 @@ impl CodeOverlay {
             view_mode_rect: [0, 0, 0, 0],
             wireframe_rect: [0, 0, 0, 0],
             submit_rect: [0, 0, 0, 0],
+            language_rect: [0, 0, 0, 0],
+            speech_language: SpeechLanguage::English,
             submit_state: SubmitButtonState::Idle,
             status_rect: [0, 0, 0, 0],
             render_mode: RenderMode::Lit,
@@ -321,6 +371,24 @@ impl CodeOverlay {
             && x <= self.view_mode_rect[2] + pad
             && y >= self.view_mode_rect[1] - pad
             && y <= self.view_mode_rect[3] + pad
+    }
+
+    pub fn is_language_hit(&self, x: i32, y: i32) -> bool {
+        if self.language_rect[2] <= self.language_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.language_rect[0] - pad
+            && x <= self.language_rect[2] + pad
+            && y >= self.language_rect[1] - pad
+            && y <= self.language_rect[3] + pad
+    }
+
+    pub fn set_speech_language(&mut self, language: SpeechLanguage) {
+        if self.speech_language != language {
+            self.speech_language = language;
+            self.hud_dirty = true;
+        }
     }
 
     pub fn is_wireframe_hit(&self, x: i32, y: i32) -> bool {
@@ -760,6 +828,7 @@ impl CodeOverlay {
         self.view_mode_rect = [0, 0, 0, 0];
         self.wireframe_rect = [0, 0, 0, 0];
         self.submit_rect = [0, 0, 0, 0];
+        self.language_rect = [0, 0, 0, 0];
         self.hud_prompt_rect = [0, 0, 0, 0];
         self.hud_mic_rect = [0, 0, 0, 0];
         self.hud_camera_rect = [0, 0, 0, 0];
@@ -772,6 +841,23 @@ impl CodeOverlay {
             let mut right_edge = view_size.x as i32 - 36;
             let by0 = top_inset;
             let by1 = by0 + button_size;
+
+            // Language selector pill in the top-left corner (EN / FR / DE / ES).
+            if !self.log_viewer_open {
+                let lang_x0 = 36;
+                let lang_x1 = lang_x0 + button_size;
+                self.language_rect = [lang_x0, by0, lang_x1, by1];
+                draw_language_button(
+                    &mut hud_img.as_mut(),
+                    view_size,
+                    lang_x0,
+                    by0,
+                    lang_x1,
+                    by1,
+                    button_radius,
+                    self.speech_language,
+                );
+            }
 
             // Bug icon button appears when the code overlay is open.
             if overlay_open {
@@ -2635,6 +2721,98 @@ fn blit_thumbnail(
             };
         }
     }
+}
+
+fn draw_language_button(
+    target: &mut Image<&mut [rgba8]>,
+    view_size: size,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    language: SpeechLanguage,
+) {
+    let (stripe_a, stripe_b, stripe_c) = match language {
+        SpeechLanguage::English => (
+            rgba8 { r: 24, g: 68, b: 148, a: 255 },
+            rgba8 { r: 235, g: 240, b: 250, a: 255 },
+            rgba8 { r: 205, g: 48, b: 58, a: 255 },
+        ),
+        SpeechLanguage::French => (
+            rgba8 { r: 28, g: 82, b: 196, a: 255 },
+            rgba8 { r: 245, g: 246, b: 248, a: 255 },
+            rgba8 { r: 218, g: 56, b: 64, a: 255 },
+        ),
+        SpeechLanguage::German => (
+            rgba8 { r: 30, g: 32, b: 36, a: 255 },
+            rgba8 { r: 210, g: 48, b: 48, a: 255 },
+            rgba8 { r: 242, g: 198, b: 56, a: 255 },
+        ),
+        SpeechLanguage::Spanish => (
+            rgba8 { r: 198, g: 38, b: 46, a: 255 },
+            rgba8 { r: 242, g: 198, b: 56, a: 255 },
+            rgba8 { r: 198, g: 38, b: 46, a: 255 },
+        ),
+    };
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 4,
+        x1,
+        y1 + 4,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    fill_rounded_rect(
+        target,
+        x0,
+        y0,
+        x1,
+        y1,
+        radius,
+        rgba8 {
+            r: 28,
+            g: 36,
+            b: 50,
+            a: 240,
+        },
+    );
+    // Compact tri-color language stripe at bottom of the button.
+    let bar_w = ((x1 - x0) * 55) / 100;
+    let bar_h = ((y1 - y0) / 11).max(6);
+    let bx0 = (x0 + x1 - bar_w) / 2;
+    let by0 = y1 - bar_h - (y1 - y0) / 6;
+    let seg = bar_w / 3;
+    fill_rect(target, bx0, by0, bx0 + seg, by0 + bar_h, stripe_a);
+    fill_rect(target, bx0 + seg, by0, bx0 + seg * 2, by0 + bar_h, stripe_b);
+    fill_rect(target, bx0 + seg * 2, by0, bx0 + bar_w, by0 + bar_h, stripe_c);
+
+    // Crisp 2-letter code (EN / FR / DE / ES) above the flag stripe.
+    let font = text::default_font();
+    let label_px = (((x1 - x0) * 34) / 100).clamp(24, 52) as u32;
+    let label_scale = Ratio {
+        num: label_px,
+        div: font[0].units_per_em() as u32,
+    };
+    let approx_w = (label_px as i32 * 6) / 10;
+    let label_x = (x0 + x1 - approx_w * 2) / 2;
+    let label_y = y0 + (y1 - y0) / 5;
+    let mut label_view = text::text(language.code());
+    label_view.paint(
+        target.as_mut(),
+        view_size,
+        label_scale,
+        xy {
+            x: label_x / label_scale,
+            y: label_y / label_scale,
+        },
+    );
 }
 
 fn draw_cell_stem_label(

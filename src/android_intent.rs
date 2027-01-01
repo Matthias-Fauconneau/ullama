@@ -283,17 +283,22 @@ pub fn hide_prompt_keyboard(app: &AndroidApp) {
     });
 }
 
-pub fn start_speech_recognition(app: &AndroidApp, prompt: &str) -> Result<(), String> {
+pub fn start_speech_recognition(
+    app: &AndroidApp,
+    prompt: &str,
+    language: &str,
+) -> Result<(), String> {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr();
     vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
         let jprompt = env.new_string(prompt)?;
+        let jlanguage = env.new_string(language)?;
         let _ = env.call_method(
             &activity,
             jni_str!("launchSpeechRecognition"),
-            jni_sig!("(Ljava/lang/String;)V"),
-            &[JValue::Object(&jprompt)],
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&jprompt), JValue::Object(&jlanguage)],
         )?;
         let _ = activity.into_raw();
         Ok(())

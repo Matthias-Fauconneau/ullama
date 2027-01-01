@@ -14,7 +14,7 @@ use ui::{Commands, Context, Event, EventContext, ImageView, Result as UiResult, 
 use viewer::{LoadOptions, ViewerState, ViewerWidget, VulkanRenderer, cli, model};
 
 use crate::android_intent::{self, IncomingIntent};
-use crate::code_overlay::{CodeOverlay, SubmitButtonState};
+use crate::code_overlay::{CodeOverlay, SpeechLanguage, SubmitButtonState};
 use crate::harness::{
     self, CapturedViewImage, ExampleLibrary, HarnessEvent, HarnessMessage,
 };
@@ -1210,6 +1210,7 @@ struct UllamaWidget {
     trigger: std::os::fd::OwnedFd,
     api_key: Option<String>,
     gemini_api_key: Option<String>,
+    speech_language: SpeechLanguage,
     conversation_histories: std::collections::HashMap<PathBuf, Vec<HarnessMessage>>,
     prompt: String,
     prompt_focused: bool,
@@ -2374,6 +2375,20 @@ impl Widget for UllamaWidget {
         {
             if *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_language_hit(position.x, position.y)
+            {
+                self.speech_language = self.speech_language.next();
+                let _ = std::fs::write(
+                    self.data_dir.join("speech_language.txt"),
+                    self.speech_language.bcp47(),
+                );
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_speech_language(self.speech_language);
+                }
+                return Ok(true);
+            }
+            if *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_view_mode_hit(position.x, position.y)
             {
                 let current_index = VIEW_MODES
@@ -2635,6 +2650,7 @@ impl Widget for UllamaWidget {
                 if let Err(err) = android_intent::start_speech_recognition(
                     &self.android_app,
                     "Describe the ulam edit",
+                    self.speech_language.bcp47(),
                 ) {
                     self.status = format!("Speech unavailable: {err}");
                 } else {
@@ -2989,7 +3005,13 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let _ = trigger_for_bg;
 
     let highlighted_spans = ulam::highlight::highlight_to_spans(&initial_source);
-    let overlay = Some(CodeOverlay::new(initial_source, highlighted_spans, true));
+    let initial_speech_language = std::fs::read_to_string(data_dir.join("speech_language.txt"))
+        .ok()
+        .map(|s| SpeechLanguage::from_bcp47(&s))
+        .unwrap_or(SpeechLanguage::English);
+    let mut overlay_value = CodeOverlay::new(initial_source, highlighted_spans, true);
+    overlay_value.set_speech_language(initial_speech_language);
+    let overlay = Some(overlay_value);
 
     let app_for_widget = app.clone();
     let title = "ullama".to_string();
@@ -3029,6 +3051,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 trigger: trigger_for_widget,
                 api_key,
                 gemini_api_key,
+                speech_language: initial_speech_language,
                 conversation_histories: std::collections::HashMap::new(),
                 prompt: String::new(),
                 prompt_focused: false,

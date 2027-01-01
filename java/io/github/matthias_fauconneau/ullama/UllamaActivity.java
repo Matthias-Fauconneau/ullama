@@ -37,6 +37,7 @@ public class UllamaActivity extends NativeActivity
 
     private EditText hiddenInput;
     private boolean updatingText = false;
+    private String pendingSpeechLanguage = "";
     private final ArrayDeque<Integer> pendingActions = new ArrayDeque<Integer>();
     private final ArrayDeque<String> pendingTexts = new ArrayDeque<String>();
 
@@ -189,6 +190,13 @@ public class UllamaActivity extends NativeActivity
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                 );
                 intent.putExtra(RecognizerIntent.EXTRA_PROMPT, text);
+                if (pendingSpeechLanguage != null && !pendingSpeechLanguage.isEmpty()) {
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, pendingSpeechLanguage);
+                    intent.putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE,
+                        pendingSpeechLanguage
+                    );
+                }
                 intent.putExtra(RecognizerIntent.EXTRA_RESULTS_PENDINGINTENT, pending);
                 intent.putExtra(
                     RecognizerIntent.EXTRA_RESULTS_PENDINGINTENT_BUNDLE,
@@ -229,7 +237,8 @@ public class UllamaActivity extends NativeActivity
         enqueueAction(0, "");
     }
 
-    public void launchSpeechRecognition(String prompt) {
+    public void launchSpeechRecognition(String prompt, String language) {
+        pendingSpeechLanguage = language != null ? language : "";
         enqueueAction(2, prompt);
     }
 
