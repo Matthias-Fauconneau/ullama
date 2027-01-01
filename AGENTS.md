@@ -20,15 +20,18 @@ Android viewer and live Cranelift JIT playground for `ulam` procedural 3D models
 ## Environment & Disk Efficiency
 
 ```bash
+export PATH=/opt/rust-bin-1.101.0/bin:$PATH
 export ANDROID_HOME=/opt/android-sdk
 export ANDROID_NDK_ROOT=/opt/android-sdk/ndk/27.2.12479018
 export RUSTUP_TOOLCHAIN=gentoo
 ```
 
+- The working Rust toolchain is `/opt/rust-bin-1.101.0/bin` (`cargo 1.101.0`). `/usr/bin/cargo` may point at a missing/stale toolchain, so put `/opt/rust-bin-1.101.0/bin` first on `PATH`. Do not download or install new toolchains (especially under `/tmp`).
 - Always build and reuse the common `ullama` target directory (`CARGO_TARGET_DIR=/srv/code/ullama/target`) with `--release` so everything shares a single profile (`target/release` and `target/aarch64-linux-android/release`) via `./scripts/build-release.sh`.
 - Do not create `target/debug` or `target/aarch64-linux-android/debug` (they consume ~26G of disk), and do not create separate `target/` directories in sibling repos (like `ulam/target`).
 - System `adb` is at `/usr/bin/adb`; `cargo apk` expects `$ANDROID_HOME/platform-tools/adb` (symlink if missing).
-- Configured `allowRead` paths: `/srv/code/ui`, `/srv/code/iso-hex-renderer`, `/opt/rust-bin-1.101.0`, `/opt/android-sdk` (if a sandboxed shell command still cannot see `/opt/android-sdk`, run the Android build/install step with `BypassSandbox: true`).
+- Git dependencies are declared in `Cargo.toml`; keep `.cargo/local.toml` absent so builds use GitHub checkouts (use `.cargo/local.toml.example` only when intentionally overriding with a local sibling checkout). `cargo update` refreshes `Cargo.lock` (crates.io + git revisions).
+- Configured `allowRead` paths: `/srv/code/ui`, `/srv/code/iso-hex-renderer`, `/opt/rust-bin-1.101.0`, `/opt/android-sdk` (if a sandboxed shell command still cannot see `/opt`, use a normal shell rather than installing a fallback toolchain).
 
 ## Build & Run
 
@@ -36,7 +39,40 @@ export RUSTUP_TOOLCHAIN=gentoo
 ./run-android.sh
 ```
 
-Compiles `java/io/github/matthias_fauconneau/ullama/UllamaActivity.java` with `javac --release 8` + `d8` into `classes.dex`, builds the Rust `cdylib` with `cargo apk build --target aarch64-linux-android`, injects `classes.dex`, runs `zipalign` + `apksigner`, installs via `adb install -r`, and launches `UllamaActivity`.
+Compiles `java/io/github/matthias_fauconneau/ullama/UllamaActivity.java` with `javac --release 8` + `d8` into `classes.dex`, builds the Rust `cdylib` with `cargo build --release --target aarch64-linux-android --lib` using the same NDK linker env/rustflags as `scripts/build-release.sh`, generates the manifest via `gen-manifest.py`, packages with `aapt2` + `package-apk.py`, runs `zipalign` + `apksigner` (using `~/.config/ullama/signing.env`/release keystore when present, otherwise `~/.android/debug.keystore`), then installs via `adb install -r` and launches `UllamaActivity` on every authorized attached device (or only `ADB_TARGET` when set). Per-device install/launch calls are wrapped in `timeout` (`ADB_INSTALL_TIMEOUT=30s`, `ADB_LAUNCH_TIMEOUT=10s` by default) so a frozen emulator does not block the physical phone. Pass `--debug` only if a debug build is truly needed. Run `./run-android.sh --help` for all supported environment variables (`ANDROID_HOME`, `ANDROID_NDK_ROOT`, `RUSTUP_TOOLCHAIN`, `ADB_TARGET`, `ADB_INSTALL_TIMEOUT`, `ADB_LAUNCH_TIMEOUT`, `ULLAMA_VERSION_CODE`, `ULLAMA_VERSION_NAME`, `ULLAMA_SIGNING_ENV`, `ANDROID_KEYSTORE_PATH`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`).
+
+### Release build / compile-only check
+
+`./scripts/build-release.sh` signs `target/release/apk/ullama.apk` and requires `~/.config/ullama/signing.env` (`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`); it exits immediately when that file is missing. To verify the Rust build without signing config:
+
+```bash
+export ANDROID_HOME=/opt/android-sdk
+export ANDROID_NDK_ROOT=/opt/android-sdk/ndk/27.2.12479018
+export PATH=/opt/rust-bin-1.101.0/bin:$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH
+CC_aarch64_linux_android=aarch64-linux-android24-clang \
+CXX_aarch64_linux_android=aarch64-linux-android24-clang++ \
+AR_aarch64_linux_android=llvm-ar \
+RANLIB_aarch64_linux_android=llvm-ranlib \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android24-clang \
+RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+  cargo build --release --target aarch64-linux-android --lib
+```
+
+Host tests: `cargo test --lib --offline`.
+
+## Code Map & Startup Data Lifecycle
+
+- `src/android_app.rs`: `android_main`/`run`, data-dir setup, JIT compilation, background events, model picker, trash action.
+- `src/code_overlay.rs`: animated syntax-highlighted overlay, model picker, thumbnails, trash button hit testing/rendering.
+- `src/harness.rs`: prompt assembly, `ExampleLibrary` (local files + embedded examples + relay overlays), replay logs, `list_runnable_names`.
+- `src/relay_examples.rs`: relay examples sync, manifest/submit, `sha256_hex`.
+- `src/openrouter.rs` / `src/gemini.rs`: provider/OAuth clients; `oracle/` and `cloudflare/` contain relay sources.
+- `java/io/github/matthias_fauconneau/ullama/UllamaActivity.java`: `NativeActivity` JNI bridge (keyboard, speech, camera, clipboard, insets, font scale).
+- `src/bundled_examples.rs` is generated by `build.rs` from the pinned `ulam` checkout; unedited bundled files (`common.ulam`, examples) are never copied to the device and resolve from the embedded copy.
+- `prepare_data_directory` creates only `cube.gltf` (placeholder shown while `dna.ulam` compiles) and `dna.ulam` when missing. `remove_unedited_example_copies` removes bundled copies whose hash matches `.pristine_examples.json` so stale copies never shadow embedded updates.
+- Disk caches live under `files/`: `glbs/<stem>.glb` + `.glb.sha256` (hash of `CACHE_VERSION` + resolved source modules) and `thumbnails/<stem>.rgba` (8-byte width/height header + RGBA, mmap fast path). `ensure_fresh_disk_cache` wipes them when `CACHE_VERSION` (from `build.rs`) changes.
+- Startup spawns the `dna.ulam` JIT compile, a non-blocking Oracle warmup request, and background relay examples sync. Picker thumbnails only load while the grid is open (`THUMBNAIL_LOADER_ACTIVE`).
+- Trash button moves the active `.ulam` to `trash/`, clears its cached GLB/hash/thumbnail/conversation history, and reopens the picker; `list_runnable_names` hides any name present in `trash/`.
 
 ## Connecting to the Pixel 7 Pro
 
@@ -99,11 +135,11 @@ PHONE_HOST=192.168.178.77 ADB_TARGET=192.168.178.77:36131 ./scripts/monitor.sh
   adb shell ime set com.android.inputmethod.latin/.LatinIME
   ```
 - **CI vs local `viewer`:** `viewer/master` embeds `.spv` in `viewer/build.rs` using `ld -m` based on `CARGO_CFG_TARGET_ARCH`; `crates/shaders/build.rs` emits arch-independent `.spv` + `.iface`.
-- **`viewer::render::HeadlessRenderer` on Android debug:** `viewer/src/renderer.rs:174` enables `VK_LAYER_KHRONOS_validation` when `cfg!(debug_assertions)`, which panics with `LayerNotPresent` on Android/Waydroid. Thumbnail rendering avoids this by JIT-compiling on background threads (`spawn_thumbnail_loader`) and rendering `128×128` offscreen thumbnails on the main thread's existing `ui::Context` via `VulkanRenderer::render_offscreen` (cached under `files/thumbnails/<stem>.rgba`).
-- **Cranelift panic isolation:** One `.ulam` example can panic inside `cranelift-frontend`; `spawn_thumbnail_loader` runs 2 worker threads and wraps each compile in `std::panic::catch_unwind`, marking failed tiles red with an `×` icon (`BackgroundEvent::ThumbnailFailed`).
+- **`viewer::render::HeadlessRenderer` on Android debug:** `viewer/src/renderer.rs:174` enables `VK_LAYER_KHRONOS_validation` when `cfg!(debug_assertions)`, which panics with `LayerNotPresent` on Android/Waydroid. Thumbnail rendering avoids this by JIT-compiling on background threads (`spawn_thumbnail_loader`) and rendering `256×256` offscreen thumbnails on the main thread's existing `ui::Context` via `VulkanRenderer::render_offscreen` (cached under `files/thumbnails/<stem>.rgba`).
+- **Cranelift panic isolation:** One `.ulam` example can panic inside `cranelift-frontend`; `spawn_thumbnail_loader` runs `available_parallelism()` worker threads, wraps each compile in `std::panic::catch_unwind` with a per-model timeout, and marks failed tiles red with an `×` icon (`BackgroundEvent::ThumbnailFailed`).
 - **Always install release builds on the phone:** Use `./scripts/build-release.sh` (produces an optimized, 16 KB page-size aligned, timestamp-`versionCode` signed release APK at `target/release/apk/ullama.apk`), then `adb -s <target> install -r target/release/apk/ullama.apk`. Never install debug builds on the phone unless explicitly debugging (debug builds are sluggish and use a different signing key / low `versionCode`).
 - **Wireless debugging port:** Android 11+ randomizes the Wireless debugging port on toggles/disconnects. To pin port `5555` until reboot, run `adb -s Pixel-7-Pro.fritz.box:<port> tcpip 5555`, then `adb connect Pixel-7-Pro.fritz.box:5555`.
-- **Always use `./run-android.sh` (or `./run-android.sh --build-only`) for debug builds:** Raw `cargo apk build` omits `classes.dex` and the injected `UllamaDocumentsProvider` manifest entry, causing `INSTALL_FAILED_INVALID_APK: code is missing`. Both `run-android.sh` and `scripts/build-release.sh` pass `-C link-arg=-Wl,-z,max-page-size=16384` for 16 KB page-size compatibility.
+- **Always use `./run-android.sh` (or `./run-android.sh --build-only`) rather than raw `cargo apk build`:** Raw `cargo apk build` omits `classes.dex` and the injected `UllamaDocumentsProvider` manifest entry, causing `INSTALL_FAILED_INVALID_APK: code is missing`. `cargo-apk` also injects `CARGO_ENCODED_RUSTFLAGS`/`target/cargo-apk-temp-extra-link-libraries`, which gives its artifacts a different fingerprint from a plain `cargo build` and makes Cargo recompile everything from scratch. `run-android.sh` and `scripts/build-release.sh` both invoke `cargo build` directly with identical NDK linker env/rustflags and the same release profile, so they share `target/aarch64-linux-android/release` artifacts (`--debug` opts into the slow debug profile). Both pass `-C link-arg=-Wl,-z,max-page-size=16384` for 16 KB page-size compatibility.
 - **Oracle Cloud LM Studio relay (`oracle/`):**
   - Live URL: `https://140.86.213.90.sslip.io` (public API exposes only `GET /health` and `POST /v1/chat/completions`, strips server/model/error details, rate-limits per-IP + global + concurrency).
   - SSH key: `~/Downloads/ssh-key-2026-12-31.key`, user `ubuntu`. Remote files: `/opt/ullama-relay/relay.py`, `/etc/ullama-relay/env` (`0600`, holds `LMSTUDIO_UPSTREAM`, `LMSTUDIO_API_KEY`, `LMSTUDIO_MODEL`), `/etc/caddy/Caddyfile`.

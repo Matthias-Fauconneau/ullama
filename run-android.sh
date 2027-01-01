@@ -1,16 +1,40 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
-# Build, inject classes.dex + UllamaDocumentsProvider manifest entry, align,
-# sign, and optionally install/launch Ullama on Android.
+# Build, package, sign, and optionally install/launch Ullama on Android.
 #
 # Usage:
-#   ./run-android.sh                # Build, install, and launch
-#   ./run-android.sh --build-only   # Build signed APK only (no adb needed)
-#   ./run-android.sh --no-launch    # Build and install, do not launch
+#   ./run-android.sh                # Build release, install, and launch
+#   ./run-android.sh --build-only   # Build signed release APK only (no adb needed)
+#   ./run-android.sh --no-launch    # Build release and install, do not launch
+#   ./run-android.sh --debug        # Use the debug profile instead (slow; avoid on phone)
+#
+# Environment:
+#   ANDROID_HOME          Android SDK root (default: /opt/android-sdk)
+#   ANDROID_NDK_ROOT      Android NDK root (default: $ANDROID_HOME/ndk/27.2.12479018)
+#   RUSTUP_TOOLCHAIN      Rust toolchain override (default: gentoo)
+#   ADB_TARGET            Install only on this adb serial (default: all authorized devices)
+#   ADB_INSTALL_TIMEOUT   Seconds allowed per `adb install` (default: 30)
+#   ADB_LAUNCH_TIMEOUT    Seconds allowed per `adb shell am start` (default: 10)
+#   ULLAMA_VERSION_CODE   Android versionCode (default: current unix timestamp)
+#   ULLAMA_VERSION_NAME   Android versionName (default: <crate-version>-local)
+#   ULLAMA_SIGNING_ENV    Signing config file (default: ~/.config/ullama/signing.env)
+#   ANDROID_KEYSTORE_PATH Release keystore path (default: ~/ullama-release.jks)
+#   ANDROID_KEY_ALIAS     Release key alias (default: ullama)
+#   ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_PASSWORD
+#                         Release signing passwords; used when set or present in
+#                         ULLAMA_SIGNING_ENV. Otherwise falls back to the debug
+#                         keystore ~/.android/debug.keystore (pass: android).
+#
+# PATH must provide cargo/rustc, javac, python3, and adb.
+# Output APK: target/release/apk/ullama.apk (or target/debug/apk/ullama.apk with --debug).
+
+set -euo pipefail
 
 build_only=false
 launch_app=true
+profile="release"
+cargo_profile_args=(--release)
+debuggable="false"
 for arg in "$@"; do
     case "$arg" in
         --build-only)
@@ -19,8 +43,13 @@ for arg in "$@"; do
         --no-launch)
             launch_app=false
             ;;
+        --debug)
+            profile="debug"
+            cargo_profile_args=()
+            debuggable="true"
+            ;;
         --help|-h)
-            sed -n '4,10p' "$0" | sed 's/^# \{0,1\}//'
+            awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } /^[[:space:]]*$/ { next } { exit }' "$0"
             exit 0
             ;;
         *)
@@ -37,18 +66,50 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-gentoo}"
 BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export PATH="$NDK_BIN:$PATH"
+
 CLASSES_DIR="target/java-classes"
 DEX_DIR="target/java-dex"
-APK="target/debug/apk/ullama.apk"
-ALIGNED_APK="target/debug/apk/ullama-aligned.apk"
-MANIFEST_SRC="target/debug/apk/AndroidManifest.xml"
-PATCHED_MANIFEST="target/debug/apk/AndroidManifest-patched.xml"
-MANIFEST_APK="target/debug/apk/manifest-only.apk"
-STRIPPED_SO="target/debug/apk/libullama-stripped.so"
-KEYSTORE="${HOME}/.android/debug.keystore"
+APK_DIR="target/apk_${profile}_build"
+OUT_DIR="target/$profile/apk"
+OUT_APK="$OUT_DIR/ullama.apk"
+UNSIGNED_APK="$APK_DIR/unsigned.apk"
+ALIGNED_APK="$APK_DIR/aligned.apk"
+MANIFEST="$APK_DIR/AndroidManifest.xml"
+SIGNING_ENV="${ULLAMA_SIGNING_ENV:-$HOME/.config/ullama/signing.env}"
+if [[ -f "$SIGNING_ENV" ]]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$SIGNING_ENV"
+    set +a
+fi
 
-mkdir -p "$CLASSES_DIR" "$DEX_DIR"
-rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/*
+sign_args=()
+if [[ -n "${ANDROID_KEYSTORE_PASSWORD:-}" || -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+    : "${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD must be set for release signing}"
+    : "${ANDROID_KEY_PASSWORD:?ANDROID_KEY_PASSWORD must be set for release signing}"
+    SIGN_KEYSTORE="${ANDROID_KEYSTORE_PATH:-$HOME/ullama-release.jks}"
+    SIGN_ALIAS="${ANDROID_KEY_ALIAS:-ullama}"
+    if [[ ! -f "$SIGN_KEYSTORE" ]]; then
+        echo "Release keystore not found: $SIGN_KEYSTORE" >&2
+        exit 1
+    fi
+    sign_args+=(--ks-key-alias "$SIGN_ALIAS")
+    sign_args+=(--ks-pass "env:ANDROID_KEYSTORE_PASSWORD")
+    sign_args+=(--key-pass "env:ANDROID_KEY_PASSWORD")
+    export ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD
+else
+    SIGN_KEYSTORE="${HOME}/.android/debug.keystore"
+    sign_args+=(--ks-pass pass:android --key-pass pass:android)
+fi
+
+VERSION_CODE="${ULLAMA_VERSION_CODE:-$(date +%s)}"
+CARGO_VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)"
+VERSION_NAME="${ULLAMA_VERSION_NAME:-${CARGO_VERSION}-local}"
+
+mkdir -p "$CLASSES_DIR" "$DEX_DIR" "$OUT_DIR"
+rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/* "$APK_DIR"
+mkdir -p "$APK_DIR/lib/arm64-v8a"
 
 javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
     java/io/github/matthias_fauconneau/ullama/UllamaActivity.java \
@@ -57,83 +118,82 @@ javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
     $(find "$CLASSES_DIR" -name '*.class')
 
-RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384" \
-cargo apk build --target aarch64-linux-android
+# Use the same toolchain/env/rustflags as scripts/build-release.sh so both
+# scripts share the same Cargo release artifacts instead of recompiling.
+CC_aarch64_linux_android=aarch64-linux-android24-clang \
+CXX_aarch64_linux_android=aarch64-linux-android24-clang++ \
+AR_aarch64_linux_android=llvm-ar \
+RANLIB_aarch64_linux_android=llvm-ranlib \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android24-clang \
+RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+    cargo build "${cargo_profile_args[@]}" --target aarch64-linux-android --lib
 
-python3 - "$MANIFEST_SRC" "$PATCHED_MANIFEST" <<'PY'
-import sys
-src_path, dst_path = sys.argv[1], sys.argv[2]
-with open(src_path, "r", encoding="utf-8") as handle:
-    manifest = handle.read()
-provider_xml = (
-    '<provider '
-    'android:name="io.github.matthias_fauconneau.ullama.UllamaDocumentsProvider" '
-    'android:authorities="io.github.matthias_fauconneau.ullama.documents" '
-    'android:grantUriPermissions="true" '
-    'android:exported="true" '
-    'android:permission="android.permission.MANAGE_DOCUMENTS">'
-    '<intent-filter>'
-    '<action android:name="android.content.action.DOCUMENTS_PROVIDER"/>'
-    '</intent-filter>'
-    '</provider>'
-)
-if "UllamaDocumentsProvider" not in manifest:
-    target = "</application>"
-    if target not in manifest:
-        raise RuntimeError("Missing </application> in AndroidManifest.xml")
-    manifest = manifest.replace(target, provider_xml + target, 1)
-with open(dst_path, "w", encoding="utf-8") as handle:
-    handle.write(manifest)
-PY
+cp "target/aarch64-linux-android/$profile/libullama.so" "$APK_DIR/lib/arm64-v8a/libullama.so"
+"$NDK_BIN/llvm-strip" --strip-unneeded "$APK_DIR/lib/arm64-v8a/libullama.so"
 
-rm -f "$MANIFEST_APK" "$STRIPPED_SO"
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$PATCHED_MANIFEST" -o "$MANIFEST_APK"
+ULLAMA_VERSION_CODE="$VERSION_CODE" \
+ULLAMA_VERSION_NAME="$VERSION_NAME" \
+ULLAMA_DEBUGGABLE="$debuggable" \
+    python3 scripts/gen-manifest.py "$MANIFEST"
 
-cp "target/aarch64-linux-android/debug/libullama.so" "$STRIPPED_SO"
-"$NDK_BIN/llvm-strip" --strip-unneeded "$STRIPPED_SO"
+"$BUILD_TOOLS/aapt2" compile --dir res -o "$APK_DIR/res.zip"
+"$BUILD_TOOLS/aapt2" link -o "$UNSIGNED_APK" \
+    --manifest "$MANIFEST" \
+    -I "$ANDROID_JAR" \
+    "$APK_DIR/res.zip"
 
-python3 - "$APK" "$DEX_DIR/classes.dex" "$MANIFEST_APK" "$STRIPPED_SO" <<'PY'
-import os, sys, zipfile
-apk_path, dex_path, manifest_apk_path, stripped_so_path = sys.argv[1:5]
-with open(dex_path, "rb") as handle:
-    dex_bytes = handle.read()
-with zipfile.ZipFile(manifest_apk_path, "r") as mzin:
-    manifest_bytes = mzin.read("AndroidManifest.xml")
-with open(stripped_so_path, "rb") as handle:
-    so_bytes = handle.read()
-tmp = apk_path + ".tmp"
-with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
-    for item in zin.infolist():
-        if (
-            item.filename in ("classes.dex", "AndroidManifest.xml", "lib/arm64-v8a/libullama.so")
-            or item.filename.startswith("META-INF/")
-        ):
-            continue
-        zout.writestr(item, zin.read(item.filename))
-    zout.writestr("AndroidManifest.xml", manifest_bytes, compress_type=zipfile.ZIP_DEFLATED)
-    zout.writestr("classes.dex", dex_bytes, compress_type=zipfile.ZIP_DEFLATED)
-    zout.writestr("lib/arm64-v8a/libullama.so", so_bytes, compress_type=zipfile.ZIP_DEFLATED)
-os.replace(tmp, apk_path)
-PY
-rm -f "$STRIPPED_SO"
+python3 scripts/package-apk.py \
+    "$UNSIGNED_APK" \
+    "$DEX_DIR/classes.dex" \
+    "$APK_DIR/lib/arm64-v8a/libullama.so"
 
-rm -f "$ALIGNED_APK"
-"$BUILD_TOOLS/zipalign" -f -p 4 "$APK" "$ALIGNED_APK"
-mv "$ALIGNED_APK" "$APK"
-
+"$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
 "$BUILD_TOOLS/apksigner" sign \
-    --ks "$KEYSTORE" \
-    --ks-pass pass:android \
-    --key-pass pass:android \
-    "$APK"
+    --ks "$SIGN_KEYSTORE" \
+    "${sign_args[@]}" \
+    --out "$OUT_APK" \
+    "$ALIGNED_APK"
 
-echo "Built signed APK: $APK"
+echo "Built signed APK: $OUT_APK"
 
 if [[ "$build_only" == true ]]; then
     exit 0
 fi
 
-adb install -r "$APK"
-if [[ "$launch_app" == true ]]; then
-    adb shell am start -n io.github.matthias_fauconneau.ullama/.UllamaActivity
+ADB_INSTALL_TIMEOUT="${ADB_INSTALL_TIMEOUT:-30}"
+ADB_LAUNCH_TIMEOUT="${ADB_LAUNCH_TIMEOUT:-10}"
+
+if [[ -n "${ADB_TARGET:-}" ]]; then
+    adb_targets=("$ADB_TARGET")
+else
+    mapfile -t adb_targets < <(
+        timeout -k 2s 10s adb devices 2>/dev/null | awk '$2 == "device" { print $1 }'
+    )
+fi
+
+if [[ ${#adb_targets[@]} -eq 0 ]]; then
+    echo "No authorized adb devices found." >&2
+    exit 1
+fi
+
+install_failures=0
+for adb_target in "${adb_targets[@]}"; do
+    echo "Installing to $adb_target..."
+    if ! timeout -k 2s "$ADB_INSTALL_TIMEOUT" adb -s "$adb_target" install -r "$OUT_APK"; then
+        echo "Install failed or timed out on $adb_target after ${ADB_INSTALL_TIMEOUT}s." >&2
+        echo "If the signature does not match the installed app, uninstall it first (loses app data): adb -s $adb_target uninstall io.github.matthias_fauconneau.ullama" >&2
+        install_failures=$((install_failures + 1))
+        continue
+    fi
+    if [[ "$launch_app" == true ]]; then
+        if ! timeout -k 2s "$ADB_LAUNCH_TIMEOUT" adb -s "$adb_target" shell am start \
+            -n io.github.matthias_fauconneau.ullama/.UllamaActivity; then
+            echo "Launch failed or timed out on $adb_target after ${ADB_LAUNCH_TIMEOUT}s." >&2
+            install_failures=$((install_failures + 1))
+        fi
+    fi
+done
+
+if [[ "$install_failures" -gt 0 ]]; then
+    exit 1
 fi
