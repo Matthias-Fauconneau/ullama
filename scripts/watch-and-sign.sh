@@ -31,11 +31,15 @@ confirm_sign() {
         kdialog --title "Ullama Build Ready" --yesno "$msg" --yes-label "Sign" --no-label "Skip" 2>/dev/null
         return $?
     elif command -v notify-send >/dev/null 2>&1; then
-        # notify-send with mako: show notification, then wait for stdin (user presses Enter in terminal)
-        # For true click-to-confirm, use a notification daemon that supports actions (e.g., dunst with -A)
-        notify-send -u normal -a "Ullama" "Build Ready" "$msg\nPress Enter in this terminal to sign, Ctrl+C to skip"
-        read -r -t 300 || return 1  # 5 min timeout
-        return 0
+        # notify-send with mako: use -A for action button + -w to wait for click
+        # Action format: "name=Label" - prints "name" to stdout when clicked
+        if notify-send -u normal -a "Ullama" -w -A "sign=Sign" -A "skip=Skip" "Build Ready" "$msg"; then
+            # Clicked "Sign" -> returns 0, prints "sign"
+            return 0
+        else
+            # Clicked "Skip" or timeout -> returns non-zero
+            return 1
+        fi
     else
         echo "$msg" >&2
         read -r -p "Sign now? [y/N] " -n 1 -t 300 || return 1

@@ -66,6 +66,13 @@ export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-gentoo}"
 BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+# Use direct JDK binaries to avoid Gentoo java-config wrapper overhead
+JAVAC="${JAVAC:-/opt/openjdk-bin-27.0.1.1_p4/bin/javac}"
+[[ -x "$JAVAC" ]] || JAVAC="$(command -v javac)"
+JAVA="${JAVA:-/opt/openjdk-bin-27.0.1.1_p4/bin/java}"
+[[ -x "$JAVA" ]] || JAVA="$(command -v java)"
+
 export PATH="$NDK_BIN:$PATH"
 
 CLASSES_DIR="target/java-classes"
@@ -108,15 +115,41 @@ CARGO_VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)"
 VERSION_NAME="${ULLAMA_VERSION_NAME:-${CARGO_VERSION}-local}"
 
 mkdir -p "$CLASSES_DIR" "$DEX_DIR" "$OUT_DIR"
-rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/* "$APK_DIR"
-mkdir -p "$APK_DIR/lib/arm64-v8a"
 
-javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
-    java/io/github/matthias_fauconneau/ullama/UllamaActivity.java \
+# Cache Java classes/dex: only rebuild if Java sources changed
+JAVA_SOURCES=(
+    java/io/github/matthias_fauconneau/ullama/UllamaActivity.java
     java/io/github/matthias_fauconneau/ullama/UllamaDocumentsProvider.java
+)
+JAVA_CHANGED=false
+if [[ ! -f "$DEX_DIR/classes.dex" ]]; then
+    JAVA_CHANGED=true
+else
+    for src in "${JAVA_SOURCES[@]}"; do
+        if [[ "$src" -nt "$DEX_DIR/classes.dex" ]]; then
+            JAVA_CHANGED=true
+            break
+        fi
+    done
+fi
 
-"$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
-    $(find "$CLASSES_DIR" -name '*.class')
+if [[ "$JAVA_CHANGED" == true ]]; then
+    echo "Java sources changed, rebuilding classes.dex..."
+    rm -rf "$CLASSES_DIR"/* "$DEX_DIR"/* "$APK_DIR"
+    mkdir -p "$APK_DIR/lib/arm64-v8a"
+    
+    "$JAVAC" --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
+        java/io/github/matthias_fauconneau/ullama/UllamaActivity.java \
+        java/io/github/matthias_fauconneau/ullama/UllamaDocumentsProvider.java
+    
+    # Call d8.jar directly with system java to avoid Gentoo java-config wrapper overhead
+    "$JAVA" -Xmx2G -cp "$BUILD_TOOLS/lib/d8.jar" com.android.tools.r8.D8 \
+        --lib "$ANDROID_JAR" --output "$DEX_DIR" \
+        $(find "$CLASSES_DIR" -name '*.class')
+else
+    echo "Using cached classes.dex"
+    mkdir -p "$APK_DIR/lib/arm64-v8a"
+fi
 
 # Keep this toolchain/env/rustflags aligned with CI (.github/workflows/android-apk.yml)
 # and AGENTS.md so release artifacts are shared instead of recompiling.
@@ -148,13 +181,22 @@ python3 scripts/package-apk.py \
     "$APK_DIR/lib/arm64-v8a/libullama.so"
 
 "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-"$BUILD_TOOLS/apksigner" sign \
-    --ks "$SIGN_KEYSTORE" \
-    "${sign_args[@]}" \
-    --out "$OUT_APK" \
-    "$ALIGNED_APK"
 
-echo "Built signed APK: $OUT_APK"
+if [[ "$build_only" == true ]]; then
+    # --build-only: copy aligned APK as output (unsigned), host will sign with release keystore
+    cp "$ALIGNED_APK" "$OUT_APK"
+    echo "Built aligned APK (unsigned): $OUT_APK"
+    echo "Run ./scripts/sign-release.sh on host to sign with release keystore"
+else
+    # Full install: sign with debug keystore
+    # Call apksigner.jar directly with system java to avoid Gentoo java-config wrapper overhead
+    "$JAVA" -Xmx1024M -jar "$BUILD_TOOLS/lib/apksigner.jar" sign \
+        --ks "$SIGN_KEYSTORE" \
+        "${sign_args[@]}" \
+        --out "$OUT_APK" \
+        "$ALIGNED_APK"
+    echo "Built signed APK: $OUT_APK"
+fi
 
 if [[ "$build_only" == true ]]; then
     # Write sentinel for host-side auto-sign watcher

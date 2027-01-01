@@ -43,6 +43,9 @@ fi
 
 echo "Signing $APK with $KEYSTORE (alias: $ALIAS)..."
 
+# Ensure Android SDK build-tools in PATH (adjust if your SDK is elsewhere)
+export PATH="${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools/34.0.0:$PATH"
+
 apksigner sign \
     --ks "$KEYSTORE" \
     --ks-key-alias "$ALIAS" \
