@@ -1742,6 +1742,39 @@ impl UllamaWidget {
 
     fn rename_model_files(&mut self, old_path: &Path, new_path: &Path) -> std::io::Result<()> {
         std::fs::rename(old_path, new_path)?;
+        let old_name = old_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_name = new_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut updated_active_source = None;
+        if old_name != new_name {
+            let directory = new_path.parent().unwrap_or(self.data_dir.as_path());
+            if let Ok(entries) = std::fs::read_dir(directory) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file()
+                        || path.extension().and_then(|extension| extension.to_str()) != Some("ulam")
+                    {
+                        continue;
+                    }
+                    let Ok(source) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let updated =
+                        ulam::rename_shebang_module_reference(&source, &old_name, &new_name);
+                    if updated != source {
+                        std::fs::write(&path, updated.clone())?;
+                        if self.script_path == old_path && path == new_path {
+                            updated_active_source = Some(updated);
+                        }
+                    }
+                }
+            }
+        }
         for ext in ["glb", "glb.sha256"] {
             let old_sidecar = old_path.with_extension(ext);
             let new_sidecar = new_path.with_extension(ext);
@@ -1764,14 +1797,6 @@ impl UllamaWidget {
             self.conversation_histories
                 .insert(new_path.to_path_buf(), history);
         }
-        let old_name = old_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let new_name = new_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
         if self.script_path == old_path {
             if let Some((err_model, _)) = self.last_compile_error.as_mut()
                 && *err_model == old_name
@@ -1782,6 +1807,10 @@ impl UllamaWidget {
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.rename_thumbnail(&old_name, &new_name);
                 overlay.set_active_model_highlight(new_name);
+                if let Some(updated_source) = updated_active_source {
+                    let spans = ulam::highlight::highlight_to_spans(&updated_source);
+                    overlay.set_source(updated_source, spans);
+                }
             }
         } else if let Some(overlay) = self.overlay.as_mut() {
             overlay.rename_thumbnail(&old_name, &new_name);
@@ -3364,15 +3393,16 @@ impl Widget for UllamaWidget {
             {
                 if selected_name == crate::code_overlay::NEW_MODEL_ITEM {
                     let new_path = next_new_model_path(&self.data_dir);
-                    if std::fs::write(&new_path, NEW_MODEL_TEMPLATE).is_ok() {
+                    let new_name = new_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let new_source = NEW_MODEL_TEMPLATE.replacen("model.ulam", &new_name, 1);
+                    if std::fs::write(&new_path, &new_source).is_ok() {
                         self.script_path = new_path.clone();
                         self.cached_runnable_names = None;
                         self.cached_part_assemblies = None;
-                        let new_name = new_path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let source = NEW_MODEL_TEMPLATE.to_string();
+                        let source = new_source;
                         let spans = ulam::highlight::highlight_to_spans(&source);
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_active_model_highlight(new_name);

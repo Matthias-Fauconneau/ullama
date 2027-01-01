@@ -118,8 +118,8 @@ javac --release 8 -cp "$ANDROID_JAR" -d "$CLASSES_DIR" \
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$DEX_DIR" \
     $(find "$CLASSES_DIR" -name '*.class')
 
-# Use the same toolchain/env/rustflags as scripts/build-release.sh so both
-# scripts share the same Cargo release artifacts instead of recompiling.
+# Keep this toolchain/env/rustflags aligned with CI (.github/workflows/android-apk.yml)
+# and AGENTS.md so release artifacts are shared instead of recompiling.
 CC_aarch64_linux_android=aarch64-linux-android24-clang \
 CXX_aarch64_linux_android=aarch64-linux-android24-clang++ \
 AR_aarch64_linux_android=llvm-ar \
@@ -157,6 +157,8 @@ python3 scripts/package-apk.py \
 echo "Built signed APK: $OUT_APK"
 
 if [[ "$build_only" == true ]]; then
+    # Write sentinel for host-side auto-sign watcher
+    touch "$OUT_DIR/.sign-now"
     exit 0
 fi
 

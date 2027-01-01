@@ -31,7 +31,7 @@ Download `ullama.apk` from the [Releases](https://github.com/Matthias-Fauconneau
 ## Development
 
 ### Prerequisites
-- Rust toolchain (`aarch64-linux-android` target) + `cargo-apk`
+- Rust toolchain (`aarch64-linux-android` target)
 - Android SDK (`platforms/android-34`, `build-tools/34.0.0`) & NDK (`27.2.12479018`)
 - JDK with `javac --release 8`
 - `python3` and `adb`
@@ -67,14 +67,34 @@ Always use `./run-android.sh` rather than raw `cargo apk build` before installin
 ./run-android.sh --no-launch
 ```
 
-The signed APK is written to `target/debug/apk/ullama.apk`.
+The signed release APK is written to `target/release/apk/ullama.apk`. Run `./run-android.sh --help` for all environment variables (timeouts, device selection, version overrides).
+
+### Release Signing (Host-Side)
+
+For a proper release build, sign on your **host** after building:
+
+```bash
+# In sandbox (or locally):
+./run-android.sh --build-only
+
+# On your host (with release keystore in ~/.config/ullama/signing.env):
+./scripts/sign-release.sh
+```
+
+**Auto-sign workflow:** Run the watcher on your host in a dedicated terminal:
+```bash
+./scripts/watch-and-sign.sh
+```
+It watches for the `.sign-now` sentinel written by `run-android.sh --build-only`, shows a notification (mako/zenity/kdialog), waits for your confirmation (left-click **Sign**), then runs `sign-release.sh`.
+
+`scripts/sign-release.sh` reads `~/.config/ullama/signing.env` (create it with `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`, optionally `ANDROID_KEYSTORE_PATH`, `ANDROID_KEY_ALIAS`). The sandbox never sees release secrets.
 
 ### Install Manually via ADB
 
 After `./run-android.sh --build-only`:
 
 ```bash
-adb install -r target/debug/apk/ullama.apk
+adb install -r target/release/apk/ullama.apk
 adb shell am start -n io.github.matthias_fauconneau.ullama/.UllamaActivity
 ```
 
