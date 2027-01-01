@@ -40,6 +40,75 @@ fn main(seed: int) -> Surface {
 }
 "#;
 
+fn next_new_model_path(data_dir: &Path) -> PathBuf {
+    for index in 1..10_000 {
+        let candidate = data_dir.join(format!("new_{index}.ulam"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    data_dir.join("new_model.ulam")
+}
+
+fn is_unnamed_new_model(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if let Some(rest) = stem.strip_prefix("new_") {
+        !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+fn slug_from_prompt(prompt: &str) -> String {
+    let mut slug = String::new();
+    let mut last_underscore = true;
+    for ch in prompt.chars() {
+        let mapped = match ch.to_ascii_lowercase() {
+            'a'..='z' | '0'..='9' => Some(ch.to_ascii_lowercase()),
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' | 'À' | 'Á' | 'Â' | 'Ä' => Some('a'),
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => Some('e'),
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => Some('i'),
+            'ò' | 'ó' | 'ô' | 'ö' | 'õ' | 'Ò' | 'Ó' | 'Ô' | 'Ö' => Some('o'),
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => Some('u'),
+            'ç' | 'Ç' => Some('c'),
+            'ñ' | 'Ñ' => Some('n'),
+            _ => None,
+        };
+        if let Some(c) = mapped {
+            slug.push(c);
+            last_underscore = false;
+        } else if !last_underscore && !slug.is_empty() {
+            slug.push('_');
+            last_underscore = true;
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn unique_model_path(data_dir: &Path, stem: &str) -> PathBuf {
+    let candidate = data_dir.join(format!("{stem}.ulam"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for index in 2..10_000 {
+        let next = data_dir.join(format!("{stem}_{index}.ulam"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
 static JNI_BRIDGE: OnceLock<
     Mutex<Option<(mpsc::Sender<BackgroundEvent>, std::os::fd::OwnedFd)>>,
 > = OnceLock::new();
@@ -411,9 +480,26 @@ fn compile_ulam_source_to_glb_with_progress(
     let result = env
         .invoke_entry("main", program.span, &main_args)
         .map_err(|err| format!("eval failed: {err:?}"))?;
-    let ulam::eval::Value::Surface(surface) = result else {
+    let ulam::eval::Value::Surface(mut surface) = result else {
         return Err(format!("expected Surface, got {}", result.type_name()));
     };
+
+    const MOBILE_TRIANGLE_BUDGET: usize = 60_000;
+    if surface.triangle_count() > MOBILE_TRIANGLE_BUDGET {
+        let original_tris = surface.triangle_count();
+        match surface.simplify(0.0, MOBILE_TRIANGLE_BUDGET, 0.015, false) {
+            Ok(simplified) => {
+                log::info!(
+                    "meshoptimizer-rs simplified {entry_name}: {original_tris} -> {} tris",
+                    simplified.triangle_count()
+                );
+                surface = std::rc::Rc::new(simplified);
+            }
+            Err(err) => {
+                log::warn!("meshoptimizer-rs simplify skipped for {entry_name}: {err}");
+            }
+        }
+    }
 
     on_progress(0.88);
     let tmp_path = glb_path.with_extension("glb.tmp");
@@ -576,19 +662,19 @@ fn spawn_jit_compile(
 
 fn render_loaded_thumbnail_on_context(
     context: &Context,
-    commands: &mut Commands,
+    _commands: &mut Commands,
     thumbnail_renderer: &mut Option<VulkanRenderer>,
     loaded: viewer::model::LoadedModel,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let renderer = match thumbnail_renderer.as_mut() {
         Some(existing) => {
             existing
-                .upload_model(context, commands, loaded)
+                .upload_model_immediate(context, loaded)
                 .map_err(|err| format!("thumbnail upload failed: {err}"))?;
             existing
         }
         None => {
-            let created = VulkanRenderer::new(context, commands, loaded)
+            let created = VulkanRenderer::new_immediate(context, loaded)
                 .map_err(|err| format!("thumbnail renderer init failed: {err}"))?;
             *thumbnail_renderer = Some(created);
             thumbnail_renderer.as_mut().unwrap()
@@ -653,7 +739,7 @@ fn render_loaded_thumbnail_on_context(
 }
 
 const THUMBNAIL_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
-const THUMBNAIL_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const THUMBNAIL_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 fn lower_current_thread_priority() {
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -785,10 +871,20 @@ fn spawn_thumbnail_loader(
                                 .file_stem()
                                 .map(|value| value.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| name.clone());
+                            // Ignore cached thumbnails older than the thumbnail renderer fix.
+                            const MIN_THUMBNAIL_CACHE_UNIX_SECS: u64 = 1798813498;
                             let cache_path = thumb_dir.join(format!("{stem}.rgba"));
+                            let cache_is_fresh = std::fs::metadata(&cache_path)
+                                .and_then(|meta| meta.modified())
+                                .ok()
+                                .and_then(|modified| {
+                                    modified.duration_since(std::time::UNIX_EPOCH).ok()
+                                })
+                                .is_some_and(|age| age.as_secs() >= MIN_THUMBNAIL_CACHE_UNIX_SECS);
 
                             // Fast disk cache hit.
-                            if let Ok(bytes) = std::fs::read(&cache_path)
+                            if cache_is_fresh
+                                && let Ok(bytes) = std::fs::read(&cache_path)
                                 && bytes.len() >= 8
                             {
                                 let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -1119,6 +1215,8 @@ struct UllamaWidget {
     prompt_focused: bool,
     ime_height_px: i32,
     llm_busy: bool,
+    busy_model_path: Option<PathBuf>,
+    pending_model_slug: Option<String>,
     status: String,
     last_compile_error: Option<(String, String)>,
     open_progress: f32,
@@ -1132,6 +1230,9 @@ struct UllamaWidget {
     dragging_code: bool,
     last_touch_y: i32,
     code_swipe_start: Option<int2>,
+    calm_down_until: Option<Instant>,
+    spin_energy: f32,
+    last_viewer_motion: Option<(Instant, int2, f32)>,
 }
 
 impl UllamaWidget {
@@ -1449,6 +1550,17 @@ impl UllamaWidget {
             return;
         };
         self.llm_busy = true;
+        self.busy_model_path = Some(self.script_path.clone());
+        if is_unnamed_new_model(&self.script_path) && self.pending_model_slug.is_none() {
+            self.pending_model_slug = Some(slug_from_prompt(&prompt));
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            let busy_name = self
+                .script_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            overlay.set_busy_model(busy_name);
+        }
         self.prompt.clear();
         self.prompt_focused = false;
         android_intent::hide_prompt_keyboard(&self.android_app);
@@ -1457,6 +1569,10 @@ impl UllamaWidget {
         let tx = self.bg_tx.clone();
         let Ok(trigger) = self.trigger.try_clone() else {
             self.llm_busy = false;
+            self.busy_model_path = None;
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_busy_model(None);
+            }
             return;
         };
         let data_dir = self.data_dir.clone();
@@ -1841,6 +1957,17 @@ impl Widget for UllamaWidget {
                 let _ = ui::trigger(&self.trigger);
             }
         }
+        if let Some(until) = self.calm_down_until {
+            if Instant::now() >= until {
+                self.calm_down_until = None;
+                self.spin_energy = 0.0;
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_calm_down_active(false);
+                }
+            } else {
+                let _ = ui::trigger(&self.trigger);
+            }
+        }
         if self.model_matches_script {
             self.viewer
                 .paint(context, commands, target.clone(), size, offset)?;
@@ -1992,6 +2119,44 @@ impl Widget for UllamaWidget {
                     }
                     BackgroundEvent::TurnFinished => {
                         self.llm_busy = false;
+                        if let Some(old_path) = self.busy_model_path.take()
+                            && let Some(slug) = self.pending_model_slug.take()
+                            && is_unnamed_new_model(&old_path)
+                            && old_path.exists()
+                        {
+                            let new_path = unique_model_path(&self.data_dir, &slug);
+                            if std::fs::rename(&old_path, &new_path).is_ok() {
+                                let old_glb = old_path.with_extension("glb");
+                                let new_glb = new_path.with_extension("glb");
+                                if old_glb.exists() {
+                                    let _ = std::fs::rename(&old_glb, &new_glb);
+                                }
+                                let old_sha = old_path.with_extension("glb.sha256");
+                                let new_sha = new_path.with_extension("glb.sha256");
+                                if old_sha.exists() {
+                                    let _ = std::fs::rename(&old_sha, &new_sha);
+                                }
+                                if let Some(history) = self.conversation_histories.remove(&old_path)
+                                {
+                                    self.conversation_histories.insert(new_path.clone(), history);
+                                }
+                                if self.script_path == old_path {
+                                    self.script_path = new_path.clone();
+                                    if let Some(overlay) = self.overlay.as_mut() {
+                                        let active_name = new_path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        overlay.set_active_model_highlight(active_name);
+                                    }
+                                }
+                                self.cached_runnable_names = None;
+                                self.cached_part_assemblies = None;
+                            }
+                        }
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_busy_model(None);
+                        }
                         self.refresh_bug_view_if_open();
                         need_paint = true;
                     }
@@ -2286,12 +2451,19 @@ impl Widget for UllamaWidget {
                 })
             {
                 if selected_name == crate::code_overlay::NEW_MODEL_ITEM {
-                    let new_path = self.data_dir.join("model.ulam");
+                    let new_path = next_new_model_path(&self.data_dir);
                     if std::fs::write(&new_path, NEW_MODEL_TEMPLATE).is_ok() {
                         self.script_path = new_path.clone();
+                        self.cached_runnable_names = None;
+                        self.cached_part_assemblies = None;
+                        let new_name = new_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         let source = NEW_MODEL_TEMPLATE.to_string();
                         let spans = ulam::highlight::highlight_to_spans(&source);
                         if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_active_model_highlight(new_name);
                             overlay.set_source(source, spans);
                             overlay.set_model_picker(false, Vec::new(), String::new());
                         }
@@ -2442,8 +2614,7 @@ impl Widget for UllamaWidget {
                 return Ok(true);
             }
 
-            if is_open
-                && *state != 0
+            if *state != 0
                 && self.has_api_key()
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_camera_hit(size, self.open_progress, position.x, position.y)
@@ -2456,8 +2627,7 @@ impl Widget for UllamaWidget {
                 return Ok(true);
             }
 
-            if is_open
-                && *state != 0
+            if *state != 0
                 && self.has_api_key()
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_mic_hit(size, self.open_progress, position.x, position.y)
@@ -2473,14 +2643,15 @@ impl Widget for UllamaWidget {
                 return Ok(true);
             }
 
-            if is_open
-                && *state != 0
+            if *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_prompt_hit(size, self.open_progress, position.x, position.y)
             {
                 if !self.has_api_key() {
                     self.start_openrouter_oauth();
                 } else if !self.prompt_focused {
+                    self.target_open = 1.0;
+                    self.open_progress = 1.0;
                     self.prompt_focused = true;
                     android_intent::show_prompt_keyboard(&self.android_app, &self.prompt);
                 }
@@ -2602,6 +2773,64 @@ impl Widget for UllamaWidget {
                 return Ok(true);
             }
             return Ok(need_paint);
+        }
+
+        if let Some(until) = self.calm_down_until {
+            if Instant::now() >= until {
+                self.calm_down_until = None;
+                self.spin_energy = 0.0;
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_calm_down_active(false);
+                }
+            }
+        }
+        if !is_open && matches!(event, Event::CrowdTouch { .. }) {
+            self.calm_down_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+            self.spin_energy = 0.0;
+            self.last_viewer_motion = None;
+            self.viewer.reset_view();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_calm_down_active(true);
+            }
+            return Ok(true);
+        }
+        if !is_open && let Some(until) = self.calm_down_until && Instant::now() < until {
+            // Smoothly block wild viewer drags while calming down.
+            if matches!(event, Event::Motion { .. } | Event::Pinch { .. }) {
+                return Ok(false);
+            }
+        }
+        if !is_open && let Event::Motion { position, buttons } = event && (buttons & 1) != 0 {
+            let now = Instant::now();
+            if let Some((prev_time, prev_pos, prev_dx)) = self.last_viewer_motion {
+                let dt = now.duration_since(prev_time).as_secs_f32().max(0.004);
+                let dx = (position.x - prev_pos.x) as f32;
+                let dy = (position.y - prev_pos.y) as f32;
+                let speed = (dx * dx + dy * dy).sqrt() / dt;
+                // Decay energy over time; spike on frantic speed or violent horizontal reversals.
+                self.spin_energy = (self.spin_energy - dt * 1.8).max(0.0);
+                if speed > 2200.0 {
+                    self.spin_energy += (speed - 2200.0) / 1800.0 * dt * 6.0;
+                }
+                if prev_dx * dx < 0.0 && dx.abs() > 35.0 {
+                    self.spin_energy += 0.45;
+                }
+                self.last_viewer_motion = Some((now, *position, dx));
+                if self.spin_energy >= 3.0 {
+                    self.calm_down_until = Some(now + std::time::Duration::from_secs(2));
+                    self.spin_energy = 0.0;
+                    self.last_viewer_motion = None;
+                    self.viewer.reset_view();
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_calm_down_active(true);
+                    }
+                    return Ok(true);
+                }
+            } else {
+                self.last_viewer_motion = Some((now, *position, 0.0));
+            }
+        } else if !is_open && matches!(event, Event::Button { state: 0, .. }) {
+            self.last_viewer_motion = None;
         }
 
         need_paint |= self
@@ -2805,6 +3034,8 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 prompt_focused: false,
                 ime_height_px: 0,
                 llm_busy: false,
+                busy_model_path: None,
+                pending_model_slug: None,
                 status: initial_status,
                 last_compile_error: None,
                 open_progress: 1.0,
@@ -2818,6 +3049,9 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 dragging_code: false,
                 last_touch_y: 0,
                 code_swipe_start: None,
+                calm_down_until: None,
+                spin_energy: 0.0,
+                last_viewer_motion: None,
             }))
         }),
     )

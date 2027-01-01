@@ -78,6 +78,9 @@ pub struct CodeOverlay {
     prompt_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
     mic_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
     camera_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
+    hud_prompt_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates (3D-only mode)
+    hud_mic_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates (3D-only mode)
+    hud_camera_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates (3D-only mode)
     bug_rect: [i32; 4],       // [x0, y0, x1, y1] in screen coordinates
     models_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
     parts_rect: [i32; 4],     // [x0, y0, x1, y1] in screen coordinates
@@ -111,6 +114,8 @@ pub struct CodeOverlay {
     loading_model_name: Option<String>,
     loading_progress: f32,
     loading_failed: bool,
+    busy_model_name: Option<String>,
+    calm_down_active: bool,
     speech_available: bool,
 }
 
@@ -142,6 +147,9 @@ impl CodeOverlay {
             prompt_rect: [0, 0, 0, 0],
             mic_rect: [0, 0, 0, 0],
             camera_rect: [0, 0, 0, 0],
+            hud_prompt_rect: [0, 0, 0, 0],
+            hud_mic_rect: [0, 0, 0, 0],
+            hud_camera_rect: [0, 0, 0, 0],
             bug_rect: [0, 0, 0, 0],
             models_rect: [0, 0, 0, 0],
             parts_rect: [0, 0, 0, 0],
@@ -175,6 +183,8 @@ impl CodeOverlay {
             loading_model_name: None,
             loading_progress: 0.0,
             loading_failed: false,
+            busy_model_name: None,
+            calm_down_active: false,
             speech_available,
         }
     }
@@ -196,17 +206,27 @@ impl CodeOverlay {
 
     pub fn is_handle_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
         let handle_x = self.panel_offset_x(view_size, open_progress) as i32;
-        let tab_h = (view_size.y as i32 / 5).clamp(160, 360);
+        let tab_h = (view_size.y as i32 / 4).clamp(200, 420);
         let tab_y0 = (view_size.y as i32 - tab_h) / 2;
         let tab_y1 = tab_y0 + tab_h;
-        let hit_pad = 40;
+        let hit_pad = 48;
         x >= handle_x - hit_pad
             && x <= handle_x + self.handle_width + hit_pad
-            && y >= tab_y0
-            && y <= tab_y1
+            && y >= tab_y0 - 48
+            && y <= tab_y1 + 48
     }
 
     pub fn is_prompt_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if open_progress <= 0.5 {
+            if self.hud_prompt_rect[2] <= self.hud_prompt_rect[0] {
+                return false;
+            }
+            let pad = 20;
+            return x >= self.hud_prompt_rect[0] - pad
+                && x <= self.hud_prompt_rect[2] + pad
+                && y >= self.hud_prompt_rect[1] - pad
+                && y <= self.hud_prompt_rect[3] + pad;
+        }
         let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
         let pad = 24;
         local_x >= self.prompt_rect[0] - pad
@@ -216,6 +236,16 @@ impl CodeOverlay {
     }
 
     pub fn is_mic_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if open_progress <= 0.5 {
+            if self.hud_mic_rect[2] <= self.hud_mic_rect[0] {
+                return false;
+            }
+            let pad = 20;
+            return x >= self.hud_mic_rect[0] - pad
+                && x <= self.hud_mic_rect[2] + pad
+                && y >= self.hud_mic_rect[1] - pad
+                && y <= self.hud_mic_rect[3] + pad;
+        }
         if self.mic_rect[2] <= self.mic_rect[0] {
             return false;
         }
@@ -228,6 +258,16 @@ impl CodeOverlay {
     }
 
     pub fn is_camera_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if open_progress <= 0.5 {
+            if self.hud_camera_rect[2] <= self.hud_camera_rect[0] {
+                return false;
+            }
+            let pad = 20;
+            return x >= self.hud_camera_rect[0] - pad
+                && x <= self.hud_camera_rect[2] + pad
+                && y >= self.hud_camera_rect[1] - pad
+                && y <= self.hud_camera_rect[3] + pad;
+        }
         if self.camera_rect[2] <= self.camera_rect[0] {
             return false;
         }
@@ -368,6 +408,20 @@ impl CodeOverlay {
         self.last_thumb_rebuild = None;
         self.dirty = true;
         self.hud_dirty = true;
+    }
+
+    pub fn set_calm_down_active(&mut self, active: bool) {
+        if self.calm_down_active != active {
+            self.calm_down_active = active;
+            self.hud_dirty = true;
+        }
+    }
+
+    pub fn set_busy_model(&mut self, name: Option<String>) {
+        if self.busy_model_name != name {
+            self.busy_model_name = name;
+            self.dirty = true;
+        }
     }
 
     pub fn set_loading_model(&mut self, name: Option<String>) {
@@ -659,7 +713,7 @@ impl CodeOverlay {
         }
 
         if need_hud_rebuild {
-            self.rebuild_hud_image(view_size, expanded_prompt, overlay_open);
+            self.rebuild_hud_image(view_size, expanded_prompt, overlay_open, has_key);
             if self.hud_pass.is_none() {
                 self.hud_pass = Some(OverlayPass::new(context)?);
             }
@@ -689,6 +743,7 @@ impl CodeOverlay {
         view_size: size,
         expanded_prompt: bool,
         overlay_open: bool,
+        has_key: bool,
     ) {
         let mut hud_img = Image::fill(
             view_size,
@@ -705,6 +760,9 @@ impl CodeOverlay {
         self.view_mode_rect = [0, 0, 0, 0];
         self.wireframe_rect = [0, 0, 0, 0];
         self.submit_rect = [0, 0, 0, 0];
+        self.hud_prompt_rect = [0, 0, 0, 0];
+        self.hud_mic_rect = [0, 0, 0, 0];
+        self.hud_camera_rect = [0, 0, 0, 0];
 
         if !expanded_prompt {
             let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
@@ -807,6 +865,139 @@ impl CodeOverlay {
                     );
                 }
             }
+
+            // Compact floating edit pill in 3D-only mode.
+            if !overlay_open && !self.model_picker_open && !self.log_viewer_open {
+                let bottom_inset = (view_size.y as i32 / 12).clamp(72, 140);
+                let pill_h = (view_size.x.min(view_size.y) as i32 / 11).clamp(96, 136);
+                let radius = pill_h / 2;
+                let py1 = view_size.y as i32 - bottom_inset;
+                let py0 = (py1 - pill_h).max(0);
+                if !has_key {
+                    let pill_w = pill_h * 2 + 24;
+                    let px0 = (view_size.x as i32 - pill_w) / 2;
+                    let px1 = px0 + pill_w;
+                    self.hud_prompt_rect = [px0, py0, px1, py1];
+                    fill_rounded_rect(
+                        &mut hud_img.as_mut(),
+                        px0,
+                        py0,
+                        px1,
+                        py1,
+                        radius,
+                        rgba8 {
+                            r: 56,
+                            g: 132,
+                            b: 244,
+                            a: 245,
+                        },
+                    );
+                    draw_sparkles_icon(
+                        &mut hud_img.as_mut(),
+                        (px0 + px1) / 2,
+                        (py0 + py1) / 2,
+                        radius,
+                    );
+                } else {
+                    let gap = 16;
+                    let prompt_w = (view_size.x as i32 / 3).clamp(220, 420);
+                    let total_w = prompt_w + gap + pill_h + gap + pill_h;
+                    let start_x = ((view_size.x as i32 - total_w) / 2).max(20);
+                    let px0 = start_x;
+                    let px1 = px0 + prompt_w;
+                    let cx0 = px1 + gap;
+                    let cx1 = cx0 + pill_h;
+                    let mx0 = cx1 + gap;
+                    let mx1 = mx0 + pill_h;
+                    self.hud_prompt_rect = [px0, py0, px1, py1];
+                    self.hud_camera_rect = [cx0, py0, cx1, py1];
+                    self.hud_mic_rect = [mx0, py0, mx1, py1];
+                    fill_rounded_rect(
+                        &mut hud_img.as_mut(),
+                        px0,
+                        py0,
+                        px1,
+                        py1,
+                        radius,
+                        rgba8 {
+                            r: 24,
+                            g: 32,
+                            b: 44,
+                            a: 230,
+                        },
+                    );
+                    draw_sparkles_icon(
+                        &mut hud_img.as_mut(),
+                        px0 + radius + 12,
+                        (py0 + py1) / 2,
+                        (radius * 3) / 4,
+                    );
+                    draw_camera_button(&mut hud_img.as_mut(), cx0, py0, cx1, py1, pill_h);
+                    draw_mic_button(&mut hud_img.as_mut(), mx0, py0, mx1, py1, pill_h, self.speech_available);
+                }
+            }
+        }
+
+        if self.calm_down_active {
+            let cx = view_size.x as i32 / 2;
+            let cy = view_size.y as i32 / 2;
+            let r = (view_size.x.min(view_size.y) as i32 / 8).clamp(72, 140);
+            fill_rounded_rect(
+                &mut hud_img.as_mut(),
+                cx - r,
+                cy - r,
+                cx + r,
+                cy + r,
+                r,
+                rgba8 {
+                    r: 32,
+                    g: 96,
+                    b: 168,
+                    a: 185,
+                },
+            );
+            let inner = (r * 3) / 4;
+            fill_rounded_rect(
+                &mut hud_img.as_mut(),
+                cx - inner,
+                cy - inner,
+                cx + inner,
+                cy + inner,
+                inner,
+                rgba8 {
+                    r: 132,
+                    g: 196,
+                    b: 255,
+                    a: 140,
+                },
+            );
+            let bar_w = (r / 5).max(10);
+            let bar_h = (r * 3) / 4;
+            let bar_gap = (r / 4).max(14);
+            let white = rgba8 {
+                r: 245,
+                g: 250,
+                b: 255,
+                a: 245,
+            };
+            fill_rounded_rect(
+                &mut hud_img.as_mut(),
+                cx - bar_gap - bar_w / 2,
+                cy - bar_h / 2,
+                cx - bar_gap + bar_w / 2,
+                cy + bar_h / 2,
+                bar_w / 2,
+                white,
+            );
+            fill_rounded_rect(
+                &mut hud_img.as_mut(),
+                cx + bar_gap - bar_w / 2,
+                cy - bar_h / 2,
+                cx + bar_gap + bar_w / 2,
+                cy + bar_h / 2,
+                bar_w / 2,
+                white,
+            );
         }
 
         premultiply_alpha(&mut hud_img.as_mut());
@@ -838,7 +1029,7 @@ impl CodeOverlay {
             .max(target_pixel_height as i32 + 4);
         self.line_height_px = line_height_px;
 
-        let handle_w = (view_size.x / 72).clamp(32, 56) as i32;
+        let handle_w = (view_size.x / 40).clamp(44, 72) as i32;
         self.handle_width = handle_w;
         let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
         let bottom_inset = (view_size.y as i32 / 10).clamp(112, 180);
@@ -973,37 +1164,40 @@ impl CodeOverlay {
                 },
             );
 
-            // Subtle left-edge swipe handle/indicator tab attached to the panel.
-            let tab_h = (view_size.y as i32 / 5).clamp(160, 360);
+            // High-visibility left-edge swipe handle tab attached to the panel.
+            let tab_h = (view_size.y as i32 / 4).clamp(200, 420);
             let tab_y0 = (view_size.y as i32 - tab_h) / 2;
             let tab_y1 = tab_y0 + tab_h;
-            fill_rect(
+            let tab_radius = (handle_w / 2).max(12);
+            fill_rounded_rect(
                 &mut img.as_mut(),
                 0,
                 tab_y0,
-                handle_w,
+                handle_w + tab_radius,
                 tab_y1,
+                tab_radius,
                 rgba8 {
-                    r: 36,
-                    g: 46,
-                    b: 60,
-                    a: 225,
+                    r: 42,
+                    g: 58,
+                    b: 82,
+                    a: 245,
                 },
             );
-            let bar_w = (handle_w / 6).max(6);
+            let bar_w = (handle_w / 5).max(8);
             let bar_x0 = (handle_w - bar_w) / 2;
             let bar_pad = tab_h / 5;
-            fill_rect(
+            fill_rounded_rect(
                 &mut img.as_mut(),
                 bar_x0,
                 tab_y0 + bar_pad,
                 bar_x0 + bar_w,
                 tab_y1 - bar_pad,
+                bar_w / 2,
                 rgba8 {
-                    r: 130,
-                    g: 175,
-                    b: 245,
-                    a: 245,
+                    r: 148,
+                    g: 196,
+                    b: 255,
+                    a: 255,
                 },
             );
 
@@ -1033,6 +1227,60 @@ impl CodeOverlay {
                 self.model_grid_rect = [gx0, gy0, gx1, gy1];
                 self.model_grid_cols = cols;
                 self.model_grid_rows = rows;
+
+                // Show a compact thumbnail loading progress bar along the top of the grid.
+                let total_models = self
+                    .model_items
+                    .iter()
+                    .filter(|item| item.as_str() != NEW_MODEL_ITEM)
+                    .count();
+                if total_models > 0 {
+                    let done_models = self
+                        .model_items
+                        .iter()
+                        .filter(|item| {
+                            item.as_str() != NEW_MODEL_ITEM
+                                && (self.model_thumbnails.contains_key(*item)
+                                    || self.failed_thumbnails.contains(*item))
+                        })
+                        .count();
+                    if done_models < total_models {
+                        let bar_h = 10;
+                        let bar_y0 = (gy0 - 16).max(top_inset + button_row_h + 4);
+                        let bar_y1 = bar_y0 + bar_h;
+                        let bar_w = (gx1 - gx0).max(1);
+                        let fraction = (done_models as f32 / total_models as f32).clamp(0.03, 1.0);
+                        let fill_w = ((bar_w as f32 * fraction).round() as i32).clamp(bar_h, bar_w);
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            gx0,
+                            bar_y0,
+                            gx1,
+                            bar_y1,
+                            bar_h / 2,
+                            rgba8 {
+                                r: 42,
+                                g: 54,
+                                b: 74,
+                                a: 220,
+                            },
+                        );
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            gx0,
+                            bar_y0,
+                            gx0 + fill_w,
+                            bar_y1,
+                            bar_h / 2,
+                            rgba8 {
+                                r: 92,
+                                g: 175,
+                                b: 255,
+                                a: 255,
+                            },
+                        );
+                    }
+                }
 
                 let cell_w = (gx1 - gx0) as f32 / cols as f32;
                 let cell_h = (gy1 - gy0) as f32 / rows as f32;
@@ -1096,6 +1344,7 @@ impl CodeOverlay {
                     }
                     let is_active = *item == self.active_model_name;
                     let is_compiling = self.compiling_thumbnails.contains(item);
+                    let is_busy_prompt = self.busy_model_name.as_deref() == Some(item.as_str());
                     let is_failed = self.failed_thumbnails.contains(item);
                     if is_active {
                         fill_rounded_rect(
@@ -1109,6 +1358,21 @@ impl CodeOverlay {
                                 r: 92,
                                 g: 175,
                                 b: 255,
+                                a: 255,
+                            },
+                        );
+                    } else if is_busy_prompt {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            cx0 - 4,
+                            cy0 - 4,
+                            cx1 + 4,
+                            cy1 + 4,
+                            corner + 3,
+                            rgba8 {
+                                r: 255,
+                                g: 145,
+                                b: 64,
                                 a: 255,
                             },
                         );
@@ -1184,6 +1448,40 @@ impl CodeOverlay {
                             cx1 - 2,
                             cy1 - 2,
                         );
+                        if is_busy_prompt {
+                            let badge_r = ((cx1 - cx0).min(cy1 - cy0) / 8).clamp(10, 22);
+                            let bx = cx0 + badge_r + 8;
+                            let by = cy0 + badge_r + 8;
+                            fill_rounded_rect(
+                                &mut img.as_mut(),
+                                bx - badge_r,
+                                by - badge_r,
+                                bx + badge_r,
+                                by + badge_r,
+                                badge_r,
+                                rgba8 {
+                                    r: 255,
+                                    g: 145,
+                                    b: 64,
+                                    a: 245,
+                                },
+                            );
+                            let dot_r = (badge_r / 4).max(2);
+                            fill_rounded_rect(
+                                &mut img.as_mut(),
+                                bx - dot_r,
+                                by - dot_r,
+                                bx + dot_r,
+                                by + dot_r,
+                                dot_r,
+                                rgba8 {
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                    a: 255,
+                                },
+                            );
+                        }
                     } else if is_failed {
                         let cell_w = cx1 - cx0;
                         let cell_h = cy1 - cy0;
@@ -1194,31 +1492,21 @@ impl CodeOverlay {
                             cy0 + (cell_h * 38) / 100,
                             cross_r,
                         );
-                        let stem = item.strip_suffix(".ulam").unwrap_or(item.as_str());
-                        let label_px = ((cell_w / 10).clamp(14, 24)) as u32;
-                        let label_scale = Ratio {
-                            num: label_px,
-                            div: font[0].units_per_em() as u32,
-                        };
-                        let max_chars = ((cell_w - 16) / (label_px as i32 * 3 / 5).max(1)).max(4) as usize;
-                        let display_label: String = stem.chars().take(max_chars).collect();
-                        let label_w = display_label.chars().count() as i32 * (label_px as i32 * 3 / 5);
-                        let label_x = ((cx0 + cx1 - label_w) / 2).max(cx0 + 6);
-                        let label_y = cy1 - label_px as i32 - 14;
-                        let mut label_view = text::text(&display_label);
-                        label_view.paint(
-                            img.as_mut(),
+                        draw_cell_stem_label(
+                            &mut img.as_mut(),
                             view_size,
-                            label_scale,
-                            xy {
-                                x: label_x / label_scale,
-                                y: label_y / label_scale,
-                            },
+                            font[0].units_per_em() as u32,
+                            item,
+                            cx0,
+                            cx1,
+                            cy1,
                         );
                     } else if is_compiling {
+                        let cell_w = cx1 - cx0;
+                        let cell_h = cy1 - cy0;
                         let mid_x = (cx0 + cx1) / 2;
-                        let mid_y = (cy0 + cy1) / 2;
-                        let dot_radius = ((cx1 - cx0).min(cy1 - cy0) / 14).max(4);
+                        let mid_y = cy0 + (cell_h * 40) / 100;
+                        let dot_radius = (cell_w.min(cell_h) / 14).max(4);
                         let dot_step = dot_radius * 3;
                         let dot_color = rgba8 {
                             r: 250,
@@ -1237,6 +1525,26 @@ impl CodeOverlay {
                                 dot_color,
                             );
                         }
+                        draw_cell_stem_label(
+                            &mut img.as_mut(),
+                            view_size,
+                            font[0].units_per_em() as u32,
+                            item,
+                            cx0,
+                            cx1,
+                            cy1,
+                        );
+                    } else {
+                        // Pending / uncached thumbnail: still show the model name.
+                        draw_cell_stem_label(
+                            &mut img.as_mut(),
+                            view_size,
+                            font[0].units_per_em() as u32,
+                            item,
+                            cx0,
+                            cx1,
+                            cy1,
+                        );
                     }
                 }
             } else if self.log_viewer_open {
@@ -2327,6 +2635,40 @@ fn blit_thumbnail(
             };
         }
     }
+}
+
+fn draw_cell_stem_label(
+    img: &mut Image<&mut [rgba8]>,
+    view_size: size,
+    units_per_em: u32,
+    item: &str,
+    cx0: i32,
+    cx1: i32,
+    cy1: i32,
+) {
+    let cell_w = cx1 - cx0;
+    let stem = item.strip_suffix(".ulam").unwrap_or(item);
+    let label_px = ((cell_w / 10).clamp(14, 24)) as u32;
+    let label_scale = Ratio {
+        num: label_px,
+        div: units_per_em,
+    };
+    let approx_w = (label_px as i32 * 3 / 5).max(1);
+    let max_chars = ((cell_w - 16) / approx_w).max(4) as usize;
+    let display_label: String = stem.chars().take(max_chars).collect();
+    let label_w = display_label.chars().count() as i32 * approx_w;
+    let label_x = ((cx0 + cx1 - label_w) / 2).max(cx0 + 6);
+    let label_y = cy1 - label_px as i32 - 14;
+    let mut label_view = text::text(&display_label);
+    label_view.paint(
+        img.as_mut(),
+        view_size,
+        label_scale,
+        xy {
+            x: label_x / label_scale,
+            y: label_y / label_scale,
+        },
+    );
 }
 
 fn draw_cross_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, radius: i32) {

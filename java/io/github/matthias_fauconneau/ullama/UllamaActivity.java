@@ -97,6 +97,17 @@ public class UllamaActivity extends NativeActivity
             int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
             nativeOnImeHeightChanged(imeBottom);
         }
+        if (Build.VERSION.SDK_INT >= 29 && view.getWidth() > 0 && view.getHeight() > 0) {
+            int w = view.getWidth();
+            int h = view.getHeight();
+            int edge = Math.max(64, w / 16);
+            int halfBand = Math.min(h / 6, (int) (100 * getResources().getDisplayMetrics().density));
+            int cy = h / 2;
+            java.util.List<android.graphics.Rect> rects = new java.util.ArrayList<android.graphics.Rect>();
+            rects.add(new android.graphics.Rect(0, cy - halfBand, edge, cy + halfBand));
+            rects.add(new android.graphics.Rect(w - edge, cy - halfBand, w, cy + halfBand));
+            view.setSystemGestureExclusionRects(rects);
+        }
         return view.onApplyWindowInsets(insets);
     }
 
