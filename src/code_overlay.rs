@@ -1068,13 +1068,16 @@ impl CodeOverlay {
         self.dirty = true;
     }
 
-    pub fn scroll_log(&mut self, delta_y: i32, view_height: u32) {
+    pub fn scroll_log(&mut self, delta_y: i32, view_height: u32) -> bool {
         let content_height = (self.log_line_count + 6) * self.line_height_px;
         let max_scroll = (content_height - view_height as i32).max(0);
         let next_scroll = (self.log_scroll_y + delta_y).clamp(0, max_scroll);
         if next_scroll != self.log_scroll_y {
             self.log_scroll_y = next_scroll;
             self.dirty = true;
+            true
+        } else {
+            false
         }
     }
 

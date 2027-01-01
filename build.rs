@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=src/examples");
     println!("cargo:rerun-if-env-changed=ULAM_EXAMPLES_DIR");
 
@@ -54,6 +55,48 @@ fn main() {
 
     let output_path = out_directory.join("bundled_examples.rs");
     fs::write(&output_path, generated).expect("failed to write generated bundled_examples.rs");
+
+    let cache_version = compute_cache_version(&manifest_directory);
+    println!("cargo:rustc-env=ULLAMA_CACHE_VERSION={cache_version}");
+}
+
+fn compute_cache_version(manifest_directory: &Path) -> String {
+    let package_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let lock_path = manifest_directory.join("Cargo.lock");
+    let ulam_entry = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|contents| {
+            let mut in_ulam = false;
+            let mut version = String::new();
+            let mut source = String::new();
+            for line in contents.lines() {
+                let trimmed = line.trim();
+                if trimmed == "[[package]]" {
+                    if in_ulam {
+                        break;
+                    }
+                    continue;
+                }
+                if trimmed == r#"name = "ulam""# {
+                    in_ulam = true;
+                    continue;
+                }
+                if in_ulam {
+                    if let Some(rest) = trimmed.strip_prefix("version = ") {
+                        version = rest.trim_matches('"').to_string();
+                    } else if let Some(rest) = trimmed.strip_prefix("source = ") {
+                        source = rest.trim_matches('"').to_string();
+                    }
+                }
+            }
+            if in_ulam {
+                Some(format!("{version}|{source}"))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("{package_version}|{ulam_entry}")
 }
 
 fn find_ulam_examples_directory(manifest_directory: &Path) -> Option<PathBuf> {

@@ -393,9 +393,46 @@ fn glb_hash_sidecar_path(glb_path: &Path) -> PathBuf {
     glb_path.with_extension("glb.sha256")
 }
 
+const CACHE_VERSION: &str = env!("ULLAMA_CACHE_VERSION");
+
+fn ensure_fresh_disk_cache(data_dir: &Path) {
+    let thumb_dir = data_dir.join("thumbnails");
+    let glbs_dir = data_dir.join("glbs");
+    let logs_dir = data_dir.join("logs");
+    let stamp_path = thumb_dir.join(".cache_version");
+    let matches = std::fs::read_to_string(&stamp_path)
+        .ok()
+        .is_some_and(|stored| stored.trim() == CACHE_VERSION);
+    if matches {
+        return;
+    }
+    log::info!(
+        "Invalidating cached GLBs/thumbnails for new build/parser version: {CACHE_VERSION}"
+    );
+    if let Ok(entries) = std::fs::read_dir(&thumb_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("rgba") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&glbs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let _ = std::fs::remove_file(logs_dir.join("failed_thumbnails.txt"));
+    let _ = std::fs::create_dir_all(&thumb_dir);
+    let _ = std::fs::write(&stamp_path, CACHE_VERSION);
+}
+
 fn resolved_modules_sha256(resolved_modules: &[(String, String)]) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
+    hasher.update(CACHE_VERSION.as_bytes());
+    hasher.update(b"\0");
     for (module_name, module_source) in resolved_modules {
         hasher.update(module_name.as_bytes());
         hasher.update(b"\0");
@@ -892,6 +929,7 @@ fn spawn_thumbnail_loader(
     let logs_dir = data_dir.join("logs");
     let _ = std::fs::create_dir_all(&thumb_dir);
     let _ = std::fs::create_dir_all(&logs_dir);
+    ensure_fresh_disk_cache(&data_dir);
     let _ = std::fs::remove_file(logs_dir.join("failed_thumbnails.txt"));
     let library = ExampleLibrary::new(Some(data_dir.clone()));
 
@@ -983,20 +1021,9 @@ fn spawn_thumbnail_loader(
                                 .file_stem()
                                 .map(|value| value.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| name.clone());
-                            // Ignore cached thumbnails older than the thumbnail renderer fix.
-                            const MIN_THUMBNAIL_CACHE_UNIX_SECS: u64 = 1798814442;
                             let cache_path = thumb_dir.join(format!("{stem}.rgba"));
-                            let cache_is_fresh = std::fs::metadata(&cache_path)
-                                .and_then(|meta| meta.modified())
-                                .ok()
-                                .and_then(|modified| {
-                                    modified.duration_since(std::time::UNIX_EPOCH).ok()
-                                })
-                                .is_some_and(|age| age.as_secs() >= MIN_THUMBNAIL_CACHE_UNIX_SECS);
-
-                            // Fast zero-copy mmap disk cache hit.
-                            if cache_is_fresh
-                                && let Ok(file) = std::fs::File::open(&cache_path)
+                            // Fast zero-copy mmap disk cache hit (invalidated by CACHE_VERSION stamp).
+                            if let Ok(file) = std::fs::File::open(&cache_path)
                                 && let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) }
                                 && mmap.len() >= 8
                             {
@@ -1358,6 +1385,10 @@ struct UllamaWidget {
     drag_moved: bool,
     dragging_code: bool,
     last_touch_y: i32,
+    scroll_velocity_y: f32,
+    scroll_residual_y: f32,
+    scroll_fling_active: bool,
+    last_scroll_sample_time: Option<Instant>,
     code_swipe_start: Option<int2>,
     calm_guard_enabled: bool,
     calm_down_until: Option<Instant>,
@@ -1627,6 +1658,11 @@ impl UllamaWidget {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if self.script_path == old_path {
+            if let Some((err_model, _)) = self.last_compile_error.as_mut()
+                && *err_model == old_name
+            {
+                *err_model = new_name.clone();
+            }
             self.script_path = new_path.to_path_buf();
             if let Some(overlay) = self.overlay.as_mut() {
                 overlay.rename_thumbnail(&old_name, &new_name);
@@ -1762,6 +1798,18 @@ impl UllamaWidget {
                 retry_error = Some(model_errors.clone());
             }
             sections.push(model_errors);
+        }
+
+        if sections.is_empty() && self.status.starts_with("ERR: ") {
+            let err_detail = self
+                .status
+                .strip_prefix("ERR: ")
+                .unwrap_or(&self.status)
+                .to_string();
+            sections.push(format!(
+                "=== COMPILE ERROR ({active_name}) ===\n{err_detail}"
+            ));
+            retry_error = Some(err_detail);
         }
 
         if sections.is_empty() {
@@ -2369,19 +2417,79 @@ impl Widget for UllamaWidget {
         let mut need_paint = false;
 
         if let Event::Idle = event {
-            if !self.dragging_handle && (self.open_progress - self.target_open).abs() > 0.002 {
+            let drawer_animating =
+                !self.dragging_handle && (self.open_progress - self.target_open).abs() > 0.002;
+            let fling_animating = self.scroll_fling_active && !self.dragging_code;
+            if drawer_animating || fling_animating {
                 let now = Instant::now();
                 let dt = self
                     .last_anim_time
-                    .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32());
+                    .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32())
+                    .clamp(0.001, 0.05);
                 self.last_anim_time = Some(now);
-                let factor = 1.0 - (-dt * 16.0).exp();
-                self.open_progress += (self.target_open - self.open_progress) * factor;
-                if (self.open_progress - self.target_open).abs() <= 0.002 {
-                    self.open_progress = self.target_open;
+                let mut still_animating = false;
+
+                if drawer_animating {
+                    let factor = 1.0 - (-dt * 16.0).exp();
+                    self.open_progress += (self.target_open - self.open_progress) * factor;
+                    if (self.open_progress - self.target_open).abs() <= 0.002 {
+                        self.open_progress = self.target_open;
+                    } else {
+                        still_animating = true;
+                    }
+                    need_paint = true;
+                }
+
+                if fling_animating {
+                    let delta_f = self.scroll_velocity_y * dt + self.scroll_residual_y;
+                    let delta_px = delta_f.round() as i32;
+                    self.scroll_residual_y = delta_f - delta_px as f32;
+                    let mut hit_boundary = false;
+                    if delta_px != 0 {
+                        let log_open = self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(CodeOverlay::is_log_viewer_open);
+                        let model_picker_open = self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(CodeOverlay::is_model_picker_open);
+                        if model_picker_open {
+                            hit_boundary = true;
+                        } else if log_open {
+                            if let Some(overlay) = self.overlay.as_mut() {
+                                if !overlay.scroll_log(delta_px, size.y) {
+                                    hit_boundary = true;
+                                }
+                            } else {
+                                hit_boundary = true;
+                            }
+                        } else {
+                            let max_scroll =
+                                self.overlay.as_ref().map_or(0, |o| o.max_scroll_y(size.y));
+                            let next_scroll = (self.scroll_y + delta_px).clamp(0, max_scroll);
+                            if next_scroll == self.scroll_y {
+                                hit_boundary = true;
+                            } else {
+                                self.scroll_y = next_scroll;
+                            }
+                        }
+                        need_paint = true;
+                    }
+                    self.scroll_velocity_y *= (-dt * 4.5).exp();
+                    if hit_boundary || self.scroll_velocity_y.abs() < 35.0 {
+                        self.scroll_fling_active = false;
+                        self.scroll_velocity_y = 0.0;
+                        self.scroll_residual_y = 0.0;
+                    } else {
+                        still_animating = true;
+                    }
+                }
+
+                if !still_animating {
                     self.last_anim_time = None;
                 }
-                return Ok(true);
+                return Ok(need_paint);
             } else {
                 self.last_anim_time = None;
             }
@@ -2966,7 +3074,11 @@ impl Widget for UllamaWidget {
                             overlay.set_model_picker(false, Vec::new(), String::new());
                         }
                         MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                        self.last_compile_error = None;
                         self.scroll_y = 0;
+                        self.scroll_fling_active = false;
+                        self.scroll_velocity_y = 0.0;
+                        self.scroll_residual_y = 0.0;
                         self.prompt.clear();
                         self.status = "New model — JIT compiling starter sphere...".to_string();
                         if let Ok(trigger_clone) = self.trigger.try_clone() {
@@ -2989,7 +3101,11 @@ impl Widget for UllamaWidget {
                     }
                     self.script_path = target_path.clone();
                     self.model_matches_script = false;
+                    self.last_compile_error = None;
                     self.scroll_y = 0;
+                    self.scroll_fling_active = false;
+                    self.scroll_velocity_y = 0.0;
+                    self.scroll_residual_y = 0.0;
                     if self.llm_busy && self.busy_model_path.as_ref() == Some(&target_path) {
                         if !self.last_llm_status.is_empty() {
                             self.status = self.last_llm_status.clone();
@@ -3264,6 +3380,10 @@ impl Widget for UllamaWidget {
                     self.dragging_code = true;
                     self.last_touch_y = position.y;
                     self.code_swipe_start = Some(*position);
+                    self.scroll_fling_active = false;
+                    self.scroll_velocity_y = 0.0;
+                    self.scroll_residual_y = 0.0;
+                    self.last_scroll_sample_time = Some(Instant::now());
                 } else {
                     if let Some(start) = self.code_swipe_start.take()
                         && (position.x - start.x).abs() <= 24
@@ -3272,8 +3392,23 @@ impl Widget for UllamaWidget {
                         && overlay.handle_code_tap(size, self.open_progress, position.x, position.y)
                     {
                         need_paint = true;
+                    } else if self.dragging_code {
+                        let now = Instant::now();
+                        let stale_sample = self
+                            .last_scroll_sample_time
+                            .is_none_or(|prev| now.duration_since(prev).as_secs_f32() > 0.12);
+                        if !stale_sample && self.scroll_velocity_y.abs() > 120.0 {
+                            self.scroll_fling_active = true;
+                            self.scroll_residual_y = 0.0;
+                            self.last_anim_time = Some(now);
+                            need_paint = true;
+                        } else {
+                            self.scroll_velocity_y = 0.0;
+                            self.scroll_residual_y = 0.0;
+                        }
                     }
                     self.dragging_code = false;
+                    self.last_scroll_sample_time = None;
                 }
                 return Ok(need_paint);
             }
@@ -3328,8 +3463,19 @@ impl Widget for UllamaWidget {
                     self.last_anim_time = Some(Instant::now());
                     return Ok(true);
                 }
+                let now = Instant::now();
                 let dy = position.y - self.last_touch_y;
                 self.last_touch_y = position.y;
+                if let Some(prev) = self.last_scroll_sample_time {
+                    let dt = now.duration_since(prev).as_secs_f32();
+                    if dt > 0.001 && dt < 0.25 {
+                        let inst_velocity = (-dy as f32) / dt;
+                        self.scroll_velocity_y = (self.scroll_velocity_y * 0.4
+                            + inst_velocity * 0.6)
+                            .clamp(-6000.0, 6000.0);
+                    }
+                }
+                self.last_scroll_sample_time = Some(now);
                 if let Some(overlay) = self.overlay.as_mut()
                     && overlay.is_model_picker_open()
                 {
@@ -3337,7 +3483,7 @@ impl Widget for UllamaWidget {
                 } else if let Some(overlay) = self.overlay.as_mut()
                     && overlay.is_log_viewer_open()
                 {
-                    overlay.scroll_log(-dy, size.y);
+                    let _ = overlay.scroll_log(-dy, size.y);
                 } else {
                     let max_scroll = self.overlay.as_ref().map_or(0, |o| o.max_scroll_y(size.y));
                     self.scroll_y = (self.scroll_y - dy).clamp(0, max_scroll);
@@ -3436,6 +3582,7 @@ fn android_main(app: AndroidApp) {
 
 fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let (data_dir, cube_path, common_path, mut script_path) = write_embedded_files(&app)?;
+    ensure_fresh_disk_cache(&data_dir);
     let mut initial_model_path = cube_path.clone();
     let mut initial_source = ExampleLibrary::new(Some(data_dir.clone()))
         .load_source("dna.ulam")
@@ -3643,6 +3790,10 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 drag_moved: false,
                 dragging_code: false,
                 last_touch_y: 0,
+                scroll_velocity_y: 0.0,
+                scroll_residual_y: 0.0,
+                scroll_fling_active: false,
+                last_scroll_sample_time: None,
                 code_swipe_start: None,
                 calm_guard_enabled,
                 calm_down_until: None,
