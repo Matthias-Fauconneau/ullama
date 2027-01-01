@@ -7,7 +7,33 @@ use serde::Serialize;
 
 use crate::bundled_examples::BUNDLED_EXAMPLES;
 
-pub const MAX_HARNESS_STEPS: usize = 6;
+pub const MAX_HARNESS_STEPS: usize = 8;
+pub const HARNESS_STEP_OPTIONS: [usize; 4] = [4, 6, 8, 12];
+const MAX_HARNESS_STEPS_FILE: &str = "max_harness_steps.txt";
+
+pub fn load_max_harness_steps(data_dir: &Path) -> usize {
+    let raw = std::fs::read_to_string(data_dir.join(MAX_HARNESS_STEPS_FILE)).ok();
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value >= 1 && *value <= 32)
+        .unwrap_or(MAX_HARNESS_STEPS)
+}
+
+pub fn save_max_harness_steps(data_dir: &Path, steps: usize) -> Result<(), String> {
+    let clamped = steps.clamp(1, 32);
+    std::fs::write(
+        data_dir.join(MAX_HARNESS_STEPS_FILE),
+        format!("{clamped}\n"),
+    )
+    .map_err(|err| format!("failed to save max_harness_steps: {err}"))
+}
+
+pub fn next_harness_step_option(current: usize) -> usize {
+    let index = HARNESS_STEP_OPTIONS
+        .iter()
+        .position(|value| *value == current)
+        .unwrap_or(0);
+    HARNESS_STEP_OPTIONS[(index + 1) % HARNESS_STEP_OPTIONS.len()]
+}
 pub const MAX_HISTORY_MESSAGES: usize = 32;
 pub const MAX_READ_LINES: usize = 250;
 pub const MAX_GREP_MATCHES: usize = 40;
@@ -1505,6 +1531,7 @@ view\n\
 # Embedded Examples (stable order)\n\
 {examples_csv}\n\n\
 If you include `tool` commands, you will receive their output (and rendered image for `view`) in the next turn. \
+Prefer emitting an initial working ulam model or patch on your very first turn before iterating or inspecting further. \
 When you are done, return your final code or patch with no `tool` block."
     )
 }
@@ -1857,11 +1884,41 @@ pub fn run_turn_with_dep_verifier(
     user_prompt: &str,
     image_attachment: Option<CapturedViewImage>,
     library: &ExampleLibrary,
+    call_model: impl FnMut(&[HarnessMessage]) -> Result<(String, String), String>,
+    render_view: impl FnMut(&str) -> Result<CapturedViewImage, String>,
+    verify_dep: impl FnMut(&ExampleLibrary, &str, &str, &str) -> Result<Vec<String>, String>,
+    on_event: impl FnMut(HarnessEvent),
+) -> Result<TurnOutcome, String> {
+    run_turn_with_dep_verifier_and_steps(
+        history,
+        script_path,
+        initial_source,
+        user_prompt,
+        image_attachment,
+        library,
+        MAX_HARNESS_STEPS,
+        call_model,
+        render_view,
+        verify_dep,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_with_dep_verifier_and_steps(
+    history: &mut Vec<HarnessMessage>,
+    script_path: &Path,
+    initial_source: &str,
+    user_prompt: &str,
+    image_attachment: Option<CapturedViewImage>,
+    library: &ExampleLibrary,
+    max_steps: usize,
     mut call_model: impl FnMut(&[HarnessMessage]) -> Result<(String, String), String>,
     mut render_view: impl FnMut(&str) -> Result<CapturedViewImage, String>,
     mut verify_dep: impl FnMut(&ExampleLibrary, &str, &str, &str) -> Result<Vec<String>, String>,
     mut on_event: impl FnMut(HarnessEvent),
 ) -> Result<TurnOutcome, String> {
+    let max_steps = max_steps.max(1);
     if history.is_empty() {
         let system_prompt = build_system_prompt(&library.list_bundled_names());
         history.push(HarnessMessage::text("system", system_prompt));
@@ -1906,10 +1963,10 @@ pub fn run_turn_with_dep_verifier(
     let mut wrote_script = false;
     let mut last_model = String::new();
 
-    for step in 0..MAX_HARNESS_STEPS {
+    for step in 0..max_steps {
         if step > 0 {
             on_event(HarnessEvent::Status(format!(
-                "step:{}/{MAX_HARNESS_STEPS}",
+                "step:{}/{max_steps}",
                 step + 1
             )));
         }
@@ -1918,7 +1975,7 @@ pub fn run_turn_with_dep_verifier(
         last_model = used_model;
         history.push(HarnessMessage::text("assistant", assistant_text.clone()));
 
-        if step + 1 == MAX_HARNESS_STEPS {
+        if step + 1 == max_steps {
             on_event(HarnessEvent::Status("finishing".to_string()));
         }
 

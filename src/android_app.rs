@@ -1381,7 +1381,9 @@ struct UllamaWidget {
     status: String,
     model_choice: openrouter::ModelChoice,
     log_detail_level: harness::LogDetailLevel,
+    max_harness_steps: usize,
     last_submitted_sha256: std::collections::HashMap<PathBuf, String>,
+    compiler_error_locked_sha256: std::collections::HashMap<PathBuf, String>,
     last_compile_error: Option<(String, String)>,
     open_progress: f32,
     target_open: f32,
@@ -1580,6 +1582,23 @@ impl UllamaWidget {
             return;
         }
         self.submit_request(prompt, None);
+    }
+
+    fn is_compiler_error(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("failed to jit-compile")
+            || lower.contains("cranelift")
+            || lower.contains("panicked at")
+    }
+
+    fn is_llm_locked_for_active_script(&self) -> bool {
+        let Some(locked_hash) = self.compiler_error_locked_sha256.get(&self.script_path) else {
+            return false;
+        };
+        let Some(current_source) = self.overlay.as_ref().map(|o| o.source()) else {
+            return false;
+        };
+        relay_examples::sha256_hex(current_source.as_bytes()) == *locked_hash
     }
 
     fn start_gemini_setup(&mut self) {
@@ -1872,8 +1891,9 @@ impl UllamaWidget {
             .is_some_and(CodeOverlay::is_log_viewer_open)
         {
             let (formatted, retry_error) = self.format_bug_view_text();
+            let llm_locked = self.is_llm_locked_for_active_script();
             if let Some(overlay) = self.overlay.as_mut() {
-                overlay.set_log_has_error(retry_error.is_some());
+                overlay.set_log_has_error(retry_error.is_some() && !llm_locked);
                 overlay.update_log_text(formatted);
             }
         }
@@ -1958,6 +1978,7 @@ impl UllamaWidget {
             return;
         };
         let data_dir = self.data_dir.clone();
+        let max_harness_steps = self.max_harness_steps;
         let common_path = self.common_path.clone();
         let script_path = self.script_path.clone();
         let glb_path = script_path.with_extension("glb");
@@ -2333,13 +2354,14 @@ impl UllamaWidget {
                 verify_result
             };
 
-            let outcome = harness::run_turn_with_dep_verifier(
+            let outcome = harness::run_turn_with_dep_verifier_and_steps(
                 &mut history,
                 &script_path,
                 &current_source,
                 &prompt,
                 image_attachment,
                 &library,
+                max_harness_steps,
                 call_model,
                 render_view,
                 verify_dep,
@@ -3001,6 +3023,36 @@ impl Widget for UllamaWidget {
                             })
                             .unwrap_or_default();
                         self.last_compile_error = Some((active_name, err.clone()));
+                        if Self::is_compiler_error(&err) {
+                            let source_opt = self
+                                .overlay
+                                .as_ref()
+                                .map(|overlay| overlay.source().to_string())
+                                .or_else(|| std::fs::read_to_string(&self.script_path).ok());
+                            if let Some(source) = source_opt {
+                                let source_hash = relay_examples::sha256_hex(source.as_bytes());
+                                self.compiler_error_locked_sha256
+                                    .insert(self.script_path.clone(), source_hash.clone());
+                                let already_submitted = self
+                                    .last_submitted_sha256
+                                    .get(&self.script_path)
+                                    .map(String::as_str)
+                                    == Some(source_hash.as_str());
+                                if !already_submitted {
+                                    self.last_submitted_sha256
+                                        .insert(self.script_path.clone(), source_hash);
+                                    if let Ok(trigger) = self.trigger.try_clone() {
+                                        spawn_example_submit(
+                                            self.data_dir.clone(),
+                                            self.script_path.clone(),
+                                            source,
+                                            self.bg_tx.clone(),
+                                            trigger,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         self.llm_busy = false;
                         self.llm_wait_start = None;
                         self.busy_model_path = None;
@@ -3339,6 +3391,22 @@ impl Widget for UllamaWidget {
             if is_open
                 && *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_log_steps_hit(position.x, position.y)
+            {
+                self.max_harness_steps = harness::next_harness_step_option(self.max_harness_steps);
+                if let Err(err) =
+                    harness::save_max_harness_steps(&self.data_dir, self.max_harness_steps)
+                {
+                    log::warn!("{err}");
+                }
+                if let Some(overlay_mut) = self.overlay.as_mut() {
+                    overlay_mut.set_log_max_steps(self.max_harness_steps);
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_log_detail_hit(position.x, position.y)
             {
                 self.log_detail_level = self.log_detail_level.next();
@@ -3348,9 +3416,10 @@ impl Widget for UllamaWidget {
                     harness::LogDetailLevel::Full => 3,
                 };
                 let (formatted, retry_error) = self.format_bug_view_text();
+                let llm_locked = self.is_llm_locked_for_active_script();
                 if let Some(overlay_mut) = self.overlay.as_mut() {
                     overlay_mut.set_log_detail_bars(bars);
-                    overlay_mut.set_log_has_error(retry_error.is_some());
+                    overlay_mut.set_log_has_error(retry_error.is_some() && !llm_locked);
                     overlay_mut.update_log_text(formatted);
                 }
                 return Ok(true);
@@ -3358,6 +3427,7 @@ impl Widget for UllamaWidget {
             if is_open
                 && *state != 0
                 && !self.llm_busy
+                && !self.is_llm_locked_for_active_script()
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_log_high_retry_hit(position.x, position.y)
             {
@@ -3381,6 +3451,7 @@ impl Widget for UllamaWidget {
             if is_open
                 && *state != 0
                 && !self.llm_busy
+                && !self.is_llm_locked_for_active_script()
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_log_retry_hit(position.x, position.y)
             {
@@ -3405,8 +3476,11 @@ impl Widget for UllamaWidget {
                 } else {
                     (String::new(), None)
                 };
+                let llm_locked = self.is_llm_locked_for_active_script();
+                let max_harness_steps = self.max_harness_steps;
                 if let Some(overlay) = self.overlay.as_mut() {
-                    overlay.set_log_has_error(retry_error.is_some());
+                    overlay.set_log_max_steps(max_harness_steps);
+                    overlay.set_log_has_error(retry_error.is_some() && !llm_locked);
                     overlay.set_log_viewer(next_open, formatted);
                 }
                 if next_open {
@@ -3430,6 +3504,7 @@ impl Widget for UllamaWidget {
             if is_open
                 && *state != 0
                 && !self.llm_busy
+                && !self.is_llm_locked_for_active_script()
                 && self.status.starts_with("ERR: ")
                 && !self.status.contains("429")
                 && let Some(overlay) = self.overlay.as_ref()
@@ -3936,6 +4011,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
             let renderer = VulkanRenderer::new(context, commands, loaded)?;
             let viewer_widget =
                 ViewerWidget::new(renderer, state, initial_model_path, watch_rx, watcher);
+            let max_harness_steps = harness::load_max_harness_steps(&data_dir);
             Ok(Box::new(UllamaWidget {
                 android_app: app_for_widget,
                 data_dir,
@@ -3991,7 +4067,9 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 status: initial_status,
                 model_choice: openrouter::ModelChoice::Auto,
                 log_detail_level: harness::LogDetailLevel::Summary,
+                max_harness_steps,
                 last_submitted_sha256: std::collections::HashMap::new(),
+                compiler_error_locked_sha256: std::collections::HashMap::new(),
                 last_compile_error: None,
                 open_progress: 1.0,
                 target_open: 1.0,

@@ -5,20 +5,16 @@ use ulam::highlight::HighlightSpan;
 use viewer::cli::RenderMode;
 use ui::{
     Commands, Context, Image, ImageView, Result as UiResult,
-    image::{rgb, rgba8},
+    image::{rgb, rgba8, sRGB8_EOTF},
     size,
     canvas::{Canvas, rgba8_to_linear},
     text::{self, Attribute, Borrowed, FontStyle, Style, View},
     vector::{num::Ratio, xy},
 };
 
+#[inline]
 fn srgb_to_linear(channel: u8) -> f32 {
-    let s = channel as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    sRGB8_EOTF[channel as usize]
 }
 
 fn spans_to_styles(spans: Vec<HighlightSpan>) -> Vec<Attribute<Style>> {
@@ -272,6 +268,8 @@ pub struct CodeOverlay {
     log_model_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_detail_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_detail_bars: u8,       // 1 = errors, 2 = summary, 3 = full
+    log_steps_rect: [i32; 4],  // [x0, y0, x1, y1] in screen coordinates
+    log_max_steps: usize,
     log_model_label: &'static str,
     log_text: String,
     log_wrapped_text: String,
@@ -377,6 +375,8 @@ impl CodeOverlay {
             log_model_rect: [0, 0, 0, 0],
             log_detail_rect: [0, 0, 0, 0],
             log_detail_bars: 2,
+            log_steps_rect: [0, 0, 0, 0],
+            log_max_steps: crate::harness::MAX_HARNESS_STEPS,
             log_model_label: "Auto",
             log_text: String::new(),
             log_wrapped_text: String::new(),
@@ -1102,6 +1102,24 @@ impl CodeOverlay {
         let clamped = bars.clamp(1, 3);
         if self.log_detail_bars != clamped {
             self.log_detail_bars = clamped;
+            self.dirty = true;
+        }
+    }
+
+    pub fn is_log_steps_hit(&self, x: i32, y: i32) -> bool {
+        if !self.log_viewer_open || self.log_steps_rect[2] <= self.log_steps_rect[0] {
+            return false;
+        }
+        let pad = 12;
+        x >= self.log_steps_rect[0] - pad
+            && x <= self.log_steps_rect[2] + pad
+            && y >= self.log_steps_rect[1] - pad
+            && y <= self.log_steps_rect[3] + pad
+    }
+
+    pub fn set_log_max_steps(&mut self, max_steps: usize) {
+        if self.log_max_steps != max_steps {
+            self.log_max_steps = max_steps;
             self.dirty = true;
         }
     }
@@ -2351,6 +2369,12 @@ impl CodeOverlay {
                 let selector_x1 = selector_x0 + selector_w;
                 let detail_x1 = view_size.x as i32 - 24;
                 let detail_x0 = (detail_x1 - selector_h - 16).max(selector_x1 + 12);
+                let steps_label = format!("↻{}", self.log_max_steps);
+                let steps_w = ((steps_label.chars().count() as i32 * approx_char_w) + 32)
+                    .clamp(selector_h + 12, selector_h * 2);
+                let steps_x1 = detail_x0 - 10;
+                let steps_x0 = (steps_x1 - steps_w).max(selector_x1 + 8);
+                self.log_steps_rect = [steps_x0, selector_y0, steps_x1, selector_y1];
                 self.log_detail_rect = [detail_x0, selector_y0, detail_x1, selector_y1];
                 let log_top = selector_y1 + 16;
                 self.log_model_rect = [selector_x0, selector_y0, selector_x1, selector_y1];
@@ -2423,6 +2447,50 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
+                // Tool roundtrip count toggle pill (cycles 4/6/8/12).
+                if steps_x1 > steps_x0 + 20 {
+                    fill_rounded_rect(
+                        &mut img.as_mut(),
+                        steps_x0,
+                        selector_y0,
+                        steps_x1,
+                        selector_y1,
+                        selector_h / 2,
+                        rgba8 {
+                            r: 44,
+                            g: 62,
+                            b: 92,
+                            a: 245,
+                        },
+                    );
+                    let steps_len = steps_label.len();
+                    img.commands.push(OverlayCommand::Text(QueuedText {
+                        text: steps_label,
+                        style: vec![Attribute {
+                            range: 0..steps_len,
+                            attribute: Style {
+                                color: rgb {
+                                    r: srgb_to_linear(230),
+                                    g: srgb_to_linear(242),
+                                    b: srgb_to_linear(255),
+                                },
+                                style: FontStyle::Normal,
+                            },
+                        }],
+                        color: text::default_color(),
+                        scale,
+                        offset_px: [
+                            (steps_x0 + 16) as f32,
+                            (selector_y0 + (selector_h - line_height_px).max(0) / 2) as f32,
+                        ],
+                        clip_rect: [
+                            steps_x0 as f32,
+                            selector_y0 as f32,
+                            steps_x1 as f32,
+                            selector_y1 as f32,
+                        ],
+                    }));
+                }
                 // Icon-only detail-level toggle pill (1/2/3 horizontal bars for Errors/Summary/Full).
                 fill_rounded_rect(
                     &mut img.as_mut(),
