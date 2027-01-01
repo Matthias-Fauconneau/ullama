@@ -288,6 +288,10 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
 enum BackgroundEvent {
     GlbReady(PathBuf),
     CompileProgress(f32),
+    CompileErrors {
+        path: PathBuf,
+        spans: Vec<std::ops::Range<usize>>,
+    },
     ScriptUpdated {
         source: String,
         path: PathBuf,
@@ -436,6 +440,50 @@ fn compile_ulam_source_to_glb(
     )
 }
 
+fn extract_error_spans_for_source(
+    source: &str,
+    active_name: &str,
+    error_text: &str,
+) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let prefix = format!("{active_name}:");
+    for line in error_text.lines() {
+        let Some(rest) = line.trim().strip_prefix(&prefix) else {
+            continue;
+        };
+        let mut parts = rest.split(':');
+        let (Some(line_str), Some(col_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(line_num), Ok(col_num)) = (line_str.parse::<usize>(), col_str.parse::<usize>())
+        else {
+            continue;
+        };
+        if line_num == 0 {
+            continue;
+        }
+        let mut byte_offset = 0usize;
+        let mut found = false;
+        for (idx, src_line) in source.split('\n').enumerate() {
+            if idx + 1 == line_num {
+                let col_offset = col_num.saturating_sub(1).min(src_line.len());
+                let start = (byte_offset + col_offset).min(source.len());
+                let end = (byte_offset + src_line.len()).max((start + 1).min(source.len()));
+                if start < end {
+                    spans.push(start..end);
+                }
+                found = true;
+                break;
+            }
+            byte_offset += src_line.len() + 1;
+        }
+        if !found && !source.is_empty() {
+            spans.push(0..1);
+        }
+    }
+    spans
+}
+
 fn compile_ulam_source_to_glb_with_progress(
     library: &ExampleLibrary,
     entry_name: &str,
@@ -459,7 +507,41 @@ fn compile_ulam_source_to_glb_with_progress(
     on_progress(0.32);
     let (program, parse_errors) = ulam::parser().parse(source_map.combined()).into_output_errors();
     if !parse_errors.is_empty() {
-        return Err(format!("{} parse error(s) in {entry_name}", parse_errors.len()));
+        let mut details = Vec::new();
+        for error in parse_errors.iter().take(10) {
+            let span = error.span();
+            let (file_name, local_range) = source_map.resolve(span.start..span.end);
+            let file_content = source_map
+                .files()
+                .iter()
+                .find(|file| file.id == file_name)
+                .map(|file| file.content.as_str())
+                .unwrap_or("");
+            let byte_offset = local_range.start.min(file_content.len());
+            let prefix = &file_content[..byte_offset];
+            let line_number = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column_number = prefix
+                .rfind('\n')
+                .map_or(byte_offset + 1, |idx| byte_offset - idx);
+            let line_text = file_content
+                .lines()
+                .nth(line_number.saturating_sub(1))
+                .unwrap_or("")
+                .trim_end();
+            if line_text.is_empty() {
+                details.push(format!(
+                    "{file_name}:{line_number}:{column_number}: {error}"
+                ));
+            } else {
+                details.push(format!(
+                    "{file_name}:{line_number}:{column_number}: {error}\n  {line_text}"
+                ));
+            }
+        }
+        if parse_errors.len() > 10 {
+            details.push(format!("... and {} more parse error(s)", parse_errors.len() - 10));
+        }
+        return Err(details.join("\n\n"));
     }
     let program = program.ok_or_else(|| "parse returned no program".to_string())?;
 
@@ -839,9 +921,15 @@ fn spawn_thumbnail_loader(
                 THUMBNAIL_COMPILE_TIMEOUT.as_secs()
             );
 
+            let mmap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let glb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let failed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             for worker_index in 0..worker_count {
                 let queue = Arc::clone(&queue);
                 let failed_models = Arc::clone(&failed_models);
+                let mmap_hits = Arc::clone(&mmap_hits);
+                let glb_hits = Arc::clone(&glb_hits);
+                let failed_count = Arc::clone(&failed_count);
                 let data_dir = data_dir.clone();
                 let thumb_dir = thumb_dir.clone();
                 let logs_dir = logs_dir.clone();
@@ -900,6 +988,7 @@ fn spawn_thumbnail_loader(
                                     .saturating_mul(height as usize)
                                     .saturating_mul(4);
                                 if width >= 256 && height >= 256 && mmap.len() == 8 + expected {
+                                    mmap_hits.fetch_add(1, Ordering::Relaxed);
                                     let _ = tx.send(BackgroundEvent::ThumbnailMapped {
                                         name,
                                         width,
@@ -926,6 +1015,7 @@ fn spawn_thumbnail_loader(
                             {
                                 match model::load_model(&hit_glb, &LoadOptions::default()) {
                                     Ok(loaded) => {
+                                        glb_hits.fetch_add(1, Ordering::Relaxed);
                                         let _ = tx.send(BackgroundEvent::ThumbnailGlbReady {
                                             name,
                                             loaded: Box::new(loaded),
@@ -1050,6 +1140,12 @@ fn spawn_thumbnail_loader(
                             let _ = ui::trigger(&worker_trigger);
                         }
                         if remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            log::info!(
+                                "thumbnail loader finished: mmap_hits={} glb_hits={} failed={}",
+                                mmap_hits.load(Ordering::Relaxed),
+                                glb_hits.load(Ordering::Relaxed),
+                                failed_count.load(Ordering::Relaxed),
+                            );
                             THUMBNAIL_LOADER_RUNNING.store(false, Ordering::Release);
                         }
                     });
@@ -1224,12 +1320,16 @@ struct UllamaWidget {
     ime_height_px: i32,
     llm_busy: bool,
     llm_wait_start: Option<Instant>,
+    celebration_start: Option<Instant>,
+    celebrate_next_glb: bool,
     busy_model_path: Option<PathBuf>,
+    last_llm_status: String,
     pending_model_slug: Option<String>,
     status: String,
     last_compile_error: Option<(String, String)>,
     open_progress: f32,
     target_open: f32,
+    last_reported_drawer_open: bool,
     last_anim_time: Option<Instant>,
     scroll_y: i32,
     dragging_handle: bool,
@@ -1508,28 +1608,44 @@ impl UllamaWidget {
         }
     }
 
-    fn format_bug_view_text(&self) -> String {
+    fn format_bug_view_text(&self) -> (String, Option<String>) {
+        let active_name = self
+            .script_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model.ulam".to_string());
+        let active_stem = self
+            .script_path
+            .file_stem()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model".to_string());
         let mut sections = Vec::new();
-        if let Some((model_name, error_message)) = &self.last_compile_error {
+        let mut retry_error: Option<String> = None;
+
+        if let Some((model_name, error_message)) = &self.last_compile_error
+            && *model_name == active_name
+        {
             sections.push(format!(
                 "=== COMPILE ERROR ({model_name}) ===\n{error_message}"
             ));
+            retry_error = Some(error_message.clone());
         }
-        let thumb_status = self
-            .overlay
-            .as_ref()
-            .map(CodeOverlay::format_thumbnail_status)
-            .unwrap_or_default();
-        if !thumb_status.is_empty() {
-            sections.push(thumb_status);
-        }
+
         let log_path = self.data_dir.join("logs/harness_replay.jsonl");
         let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let replay_text = harness::format_replay_log_for_viewer(&raw_log, 200);
-        if !replay_text.is_empty() {
-            sections.push(replay_text);
+        let model_errors = harness::format_model_errors_for_viewer(&raw_log, &active_stem, 200);
+        if !model_errors.is_empty() {
+            if retry_error.is_none() {
+                retry_error = Some(model_errors.clone());
+            }
+            sections.push(model_errors);
         }
-        sections.join("\n\n")
+
+        if sections.is_empty() {
+            (format!("// No errors for {active_name}."), None)
+        } else {
+            (sections.join("\n\n"), retry_error)
+        }
     }
 
     fn refresh_bug_view_if_open(&mut self) {
@@ -1538,8 +1654,9 @@ impl UllamaWidget {
             .as_ref()
             .is_some_and(CodeOverlay::is_log_viewer_open)
         {
-            let formatted = self.format_bug_view_text();
+            let (formatted, retry_error) = self.format_bug_view_text();
             if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_log_has_error(retry_error.is_some());
                 overlay.update_log_text(formatted);
             }
         }
@@ -1613,6 +1730,7 @@ impl UllamaWidget {
         self.prompt_focused = false;
         android_intent::hide_prompt_keyboard(&self.android_app);
         self.status = self.waiting_tip(0).to_string();
+        self.last_llm_status = self.status.clone();
 
         let tx = self.bg_tx.clone();
         let Ok(trigger) = self.trigger.try_clone() else {
@@ -1778,7 +1896,27 @@ impl UllamaWidget {
                         .map_err(|err| format!("write failed: {err}"))?;
                     let (compile_result, compile_latency_ms) =
                         harness::measure_duration(|| {
-                            compile_ulam_to_glb(&common_path, &script_path, &glb_path)
+                            let entry_name = script_path
+                                .file_name()
+                                .map(|value| value.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "model.ulam".to_string());
+                            let library =
+                                ExampleLibrary::new(script_path.parent().map(Path::to_path_buf));
+                            let progress_tx = tx.clone();
+                            let progress_trigger = trigger.try_clone().ok();
+                            compile_ulam_source_to_glb_with_progress(
+                                &library,
+                                &entry_name,
+                                latest_source,
+                                &glb_path,
+                                move |progress| {
+                                    let _ =
+                                        progress_tx.send(BackgroundEvent::CompileProgress(progress));
+                                    if let Some(ref trig) = progress_trigger {
+                                        let _ = ui::trigger(trig);
+                                    }
+                                },
+                            )
                         });
                     replay_logger.record(serde_json::json!({
                         "event": "jit_compile",
@@ -1823,7 +1961,27 @@ impl UllamaWidget {
                     let _ = ui::trigger(&trigger);
                     let (compile_result, compile_latency_ms) =
                         harness::measure_duration(|| {
-                            compile_ulam_to_glb(&common_path, &script_path, &glb_path)
+                            let entry_name = script_path
+                                .file_name()
+                                .map(|value| value.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "model.ulam".to_string());
+                            let library =
+                                ExampleLibrary::new(script_path.parent().map(Path::to_path_buf));
+                            let progress_tx = tx.clone();
+                            let progress_trigger = trigger.try_clone().ok();
+                            compile_ulam_source_to_glb_with_progress(
+                                &library,
+                                &entry_name,
+                                &new_source,
+                                &glb_path,
+                                move |progress| {
+                                    let _ =
+                                        progress_tx.send(BackgroundEvent::CompileProgress(progress));
+                                    if let Some(ref trig) = progress_trigger {
+                                        let _ = ui::trigger(trig);
+                                    }
+                                },
+                            )
                         });
                     replay_logger.record(serde_json::json!({
                         "event": "script_written",
@@ -1945,13 +2103,9 @@ impl UllamaWidget {
             let _ = tx.send(BackgroundEvent::TurnFinished);
 
             match outcome {
-                Ok(turn) => {
-                    let message = if turn.wrote_script {
-                        format!("Updated ({})", turn.last_model)
-                    } else {
-                        format!("Done ({})", turn.last_model)
-                    };
-                    let _ = tx.send(BackgroundEvent::Status(message));
+                Ok(_turn) => {
+                    // No jargon status like "Updated (oracle-relay)"; the particle burst
+                    // and live compilation progress communicate success visually.
                 }
                 Err(err) => {
                     let hint = if gemini_api_key.is_none() && err.contains("429") {
@@ -2033,12 +2187,34 @@ impl Widget for UllamaWidget {
                 overlay.set_llm_waiting_phase(None);
             }
         }
+        if let Some(start) = self.celebration_start {
+            let elapsed = start.elapsed().as_secs_f32();
+            if elapsed >= 1.15 {
+                self.celebration_start = None;
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_celebration_phase(None);
+                }
+            } else {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_celebration_phase(Some(elapsed / 1.15));
+                }
+                let _ = ui::trigger(&self.trigger);
+            }
+        }
+        if !self.model_matches_script {
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_clear_background(true);
+            }
+        } else if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_clear_background(false);
+        }
         if self.model_matches_script {
             self.viewer
                 .paint(context, commands, target.clone(), size, offset)?;
         }
         let has_key = self.has_api_key();
         if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_opaque_backdrop(!self.model_matches_script);
             overlay.paint(
                 context,
                 commands,
@@ -2052,6 +2228,9 @@ impl Widget for UllamaWidget {
                 self.prompt_focused,
                 self.ime_height_px,
             )?;
+            if overlay.is_dirty() {
+                let _ = ui::trigger(&self.trigger);
+            }
         }
         Ok(())
     }
@@ -2096,7 +2275,13 @@ impl Widget for UllamaWidget {
             while let Ok(msg) = self.bg_rx.try_recv() {
                 match msg {
                     BackgroundEvent::GlbReady(glb_path) => {
-                        let options = cli::parse([glb_path.clone().into_os_string()])?;
+                        let mut options = cli::parse([glb_path.clone().into_os_string()])?;
+                        if size.x > 0 && size.y > 0 {
+                            options.size = cli::RenderSize {
+                                width: size.x,
+                                height: size.y,
+                            };
+                        }
                         let load_options = LoadOptions::from(&options);
                         let loaded = model::load_model(&glb_path, &load_options)
                             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -2135,13 +2320,27 @@ impl Widget for UllamaWidget {
                         if !self.llm_busy {
                             self.status.clear();
                         }
+                        if self.celebrate_next_glb {
+                            self.celebrate_next_glb = false;
+                            self.celebration_start = Some(Instant::now());
+                            self.status.clear();
+                        }
                         self.model_matches_script = true;
                         self.last_compile_error = None;
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_loading_model(None);
+                            overlay.set_error_spans(Vec::new());
                         }
                         self.refresh_bug_view_if_open();
                         need_paint = true;
+                    }
+                    BackgroundEvent::CompileErrors { path, spans } => {
+                        if path == self.script_path
+                            && let Some(overlay) = self.overlay.as_mut()
+                        {
+                            overlay.set_error_spans(spans);
+                            need_paint = true;
+                        }
                     }
                     BackgroundEvent::CompileProgress(progress) => {
                         if let Some(overlay) = self.overlay.as_mut() {
@@ -2162,10 +2361,17 @@ impl Widget for UllamaWidget {
                         }
                     }
                     BackgroundEvent::ScriptUpdated { source, path } => {
+                        let model_name = path
+                            .file_name()
+                            .map(|value| value.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "model.ulam".to_string());
                         self.script_path = path;
+                        self.celebrate_next_glb = true;
                         let spans = ulam::highlight::highlight_to_spans(&source);
                         if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_active_model_highlight(model_name.clone());
                             overlay.set_source(source, spans);
+                            overlay.set_loading_model(Some(model_name));
                             overlay.set_submit_state(SubmitButtonState::Idle);
                         }
                         need_paint = true;
@@ -2185,6 +2391,7 @@ impl Widget for UllamaWidget {
                     BackgroundEvent::TurnFinished => {
                         self.llm_busy = false;
                         self.llm_wait_start = None;
+                        self.last_llm_status.clear();
                         if let Some(old_path) = self.busy_model_path.take()
                             && let Some(slug) = self.pending_model_slug.take()
                             && is_unnamed_new_model(&old_path)
@@ -2401,11 +2608,17 @@ impl Widget for UllamaWidget {
                                 .next()
                                 .and_then(|s| s.parse::<usize>().ok())
                                 .unwrap_or(1);
-                            self.status = self.waiting_tip(step_num.saturating_sub(1)).to_string();
+                            let tip = self.waiting_tip(step_num.saturating_sub(1)).to_string();
+                            self.last_llm_status = tip.clone();
+                            self.status = tip;
                         } else if msg == "finishing" || msg == "building_3d" {
-                            self.status = self.waiting_tip(5).to_string();
+                            let tip = self.waiting_tip(5).to_string();
+                            self.last_llm_status = tip.clone();
+                            self.status = tip;
                         } else if msg.starts_with("Fallback: asking ") {
-                            self.status = self.waiting_tip(1).to_string();
+                            let tip = self.waiting_tip(1).to_string();
+                            self.last_llm_status = tip.clone();
+                            self.status = tip;
                         } else {
                             self.status = msg;
                         }
@@ -2418,10 +2631,26 @@ impl Widget for UllamaWidget {
                             .file_name()
                             .map(|value| value.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "model.ulam".to_string());
+                        let error_spans = self
+                            .overlay
+                            .as_ref()
+                            .map(|overlay| {
+                                extract_error_spans_for_source(
+                                    overlay.source(),
+                                    &active_name,
+                                    &err,
+                                )
+                            })
+                            .unwrap_or_default();
                         self.last_compile_error = Some((active_name, err.clone()));
                         self.llm_busy = false;
+                        self.llm_wait_start = None;
+                        self.busy_model_path = None;
+                        self.last_llm_status.clear();
                         self.status = format!("ERR: {err}");
                         if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_error_spans(error_spans);
+                            overlay.set_busy_model(None);
                             overlay.set_loading_failed(true);
                         }
                         self.refresh_bug_view_if_open();
@@ -2432,6 +2661,10 @@ impl Widget for UllamaWidget {
         }
 
         let is_open = self.open_progress > 0.5;
+        if is_open != self.last_reported_drawer_open {
+            self.last_reported_drawer_open = is_open;
+            android_intent::set_drawer_open(&self.android_app, is_open);
+        }
         if let Event::Key(ch) = event
             && self.prompt_focused
         {
@@ -2617,9 +2850,16 @@ impl Widget for UllamaWidget {
                     self.script_path = target_path.clone();
                     self.model_matches_script = false;
                     self.scroll_y = 0;
-                    self.status.clear();
+                    if self.llm_busy && self.busy_model_path.as_ref() == Some(&target_path) {
+                        if !self.last_llm_status.is_empty() {
+                            self.status = self.last_llm_status.clone();
+                        }
+                    } else {
+                        self.status.clear();
+                    }
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_active_model_highlight(resolved_name.clone());
+                        overlay.set_error_spans(Vec::new());
                         overlay.set_model_picker(false, Vec::new(), String::new());
                         overlay.set_loading_model(Some(resolved_name.clone()));
                         overlay.set_submit_state(SubmitButtonState::Idle);
@@ -2689,16 +2929,36 @@ impl Widget for UllamaWidget {
             }
             if is_open
                 && *state != 0
+                && !self.llm_busy
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_log_retry_hit(position.x, position.y)
+            {
+                let (_formatted, retry_error) = self.format_bug_view_text();
+                if let Some(error_detail) = retry_error {
+                    if let Some(overlay_mut) = self.overlay.as_mut() {
+                        overlay_mut.set_log_viewer(false, String::new());
+                        overlay_mut.set_log_has_error(false);
+                    }
+                    let follow_up = format!(
+                        "The previous code failed to compile/evaluate with this error:\n{error_detail}\nPlease fix it."
+                    );
+                    self.submit_request(follow_up, None);
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_bug_hit(position.x, position.y)
             {
                 let next_open = !overlay.is_log_viewer_open();
-                let formatted = if next_open {
+                let (formatted, retry_error) = if next_open {
                     self.format_bug_view_text()
                 } else {
-                    String::new()
+                    (String::new(), None)
                 };
                 if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_log_has_error(retry_error.is_some());
                     overlay.set_log_viewer(next_open, formatted);
                 }
                 if next_open {
@@ -2788,9 +3048,10 @@ impl Widget for UllamaWidget {
                 && let Some(overlay) = self.overlay.as_ref()
             {
                 let near_right_edge = !is_open && position.x >= size.x as i32 - 80;
+                let near_left_edge = is_open && position.x <= 120;
                 let on_handle =
                     overlay.is_handle_hit(size, self.open_progress, position.x, position.y);
-                if *state != 0 && (on_handle || near_right_edge) {
+                if *state != 0 && (on_handle || near_right_edge || near_left_edge) {
                     self.dragging_handle = true;
                     self.drag_start_x = position.x;
                     self.drag_start_progress = self.open_progress;
@@ -2804,7 +3065,12 @@ impl Widget for UllamaWidget {
                 if !self.drag_moved {
                     self.target_open = if self.target_open < 0.5 { 1.0 } else { 0.0 };
                 } else {
-                    self.target_open = if self.open_progress > 0.35 { 1.0 } else { 0.0 };
+                    let threshold = if self.drag_start_progress < 0.5 {
+                        0.25
+                    } else {
+                        0.80
+                    };
+                    self.target_open = if self.open_progress >= threshold { 1.0 } else { 0.0 };
                 }
                 if self.target_open < 0.5 {
                     self.prompt_focused = false;
@@ -2854,7 +3120,12 @@ impl Widget for UllamaWidget {
                 return Ok(true);
             }
             self.dragging_handle = false;
-            self.target_open = if self.open_progress > 0.35 { 1.0 } else { 0.0 };
+            let threshold = if self.drag_start_progress < 0.5 {
+                0.25
+            } else {
+                0.80
+            };
+            self.target_open = if self.open_progress >= threshold { 1.0 } else { 0.0 };
             self.last_anim_time = Some(Instant::now());
             return Ok(true);
         }
@@ -2864,8 +3135,8 @@ impl Widget for UllamaWidget {
         {
             if self.dragging_code && (buttons & 1) != 0 {
                 if let Some(start) = self.code_swipe_start
-                    && position.x - start.x > 120
-                    && (position.x - start.x).abs() > (position.y - start.y).abs() * 2
+                    && position.x - start.x > 90
+                    && (position.x - start.x).abs() * 2 > (position.y - start.y).abs() * 3
                 {
                     self.target_open = 0.0;
                     self.prompt_focused = false;
@@ -3127,6 +3398,9 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(|s| matches!(s.trim(), "1" | "true" | "on"));
     let mut overlay_value = CodeOverlay::new(initial_source, highlighted_spans, true);
     overlay_value.set_speech_language(initial_speech_language);
+    if let Some(initial_name) = script_path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        overlay_value.set_active_model_highlight(initial_name);
+    }
     let overlay = Some(overlay_value);
 
     let app_for_widget = app.clone();
@@ -3174,12 +3448,16 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 ime_height_px: 0,
                 llm_busy: false,
                 llm_wait_start: None,
+                celebration_start: None,
+                celebrate_next_glb: false,
                 busy_model_path: None,
+                last_llm_status: String::new(),
                 pending_model_slug: None,
                 status: initial_status,
                 last_compile_error: None,
                 open_progress: 1.0,
                 target_open: 1.0,
+                last_reported_drawer_open: true,
                 last_anim_time: None,
                 scroll_y: 0,
                 dragging_handle: false,

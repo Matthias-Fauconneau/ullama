@@ -7,6 +7,7 @@ use ui::{
     Commands, Context, Image, ImageView, Result as UiResult,
     image::{rgb, rgba8},
     size,
+    canvas::Canvas,
     text::{self, Attribute, Borrowed, FontStyle, OverlayPass, Style, View},
     vector::{num::Ratio, xy},
 };
@@ -115,10 +116,26 @@ pub enum SubmitButtonState {
     Failed,
 }
 
+struct QueuedText {
+    text: String,
+    style: Vec<Attribute<Style>>,
+    color: rgb<f32>,
+    scale: Ratio,
+    offset_px: [f32; 2],
+    clip_rect: [f32; 4],
+}
+
 pub struct CodeOverlay {
     source: String,
     style: Vec<Attribute<Style>>,
     line_count: i32,
+    wrapped_source: String,
+    wrapped_style: Vec<Attribute<Style>>,
+    wrapped_line_count: i32,
+    cached_wrap_width_px: i32,
+    cached_wrap_scale_num: u32,
+    error_spans: Vec<std::ops::Range<usize>>,
+    cached_squiggles: Vec<(i32, i32, i32)>, // (wrapped_line, x0_px, x1_px) relative to text_left
     cached_size: size,
     cached_scroll_y: i32,
     cached_status: String,
@@ -134,6 +151,9 @@ pub struct CodeOverlay {
     cached_hud_overlay_open: bool,
     hud_image: Option<Image<Box<[rgba8]>>>,
     hud_pass: Option<OverlayPass>,
+    canvas: Option<Canvas>,
+    panel_text_draws: Vec<QueuedText>,
+    hud_text_draws: Vec<QueuedText>,
     line_height_px: i32,
     font_scale: f32,
     handle_width: i32,
@@ -157,6 +177,8 @@ pub struct CodeOverlay {
     render_mode: RenderMode,
     wireframe: bool,
     log_viewer_open: bool,
+    log_has_error: bool,
+    log_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_text: String,
     log_style: Vec<Attribute<Style>>,
     log_line_count: i32,
@@ -181,7 +203,10 @@ pub struct CodeOverlay {
     loading_failed: bool,
     busy_model_name: Option<String>,
     calm_down_active: bool,
+    opaque_backdrop: bool,
+    clear_background: bool,
     llm_waiting_phase: Option<f32>,
+    celebration_phase: Option<f32>,
     speech_available: bool,
 }
 
@@ -192,6 +217,13 @@ impl CodeOverlay {
             source,
             style: spans_to_styles(spans),
             line_count,
+            wrapped_source: String::new(),
+            wrapped_style: Vec::new(),
+            wrapped_line_count: line_count,
+            cached_wrap_width_px: 0,
+            cached_wrap_scale_num: 0,
+            error_spans: Vec::new(),
+            cached_squiggles: Vec::new(),
             cached_size: xy { x: 0, y: 0 },
             cached_scroll_y: 0,
             cached_status: String::new(),
@@ -207,6 +239,9 @@ impl CodeOverlay {
             cached_hud_overlay_open: true,
             hud_image: None,
             hud_pass: None,
+            canvas: None,
+            panel_text_draws: Vec::new(),
+            hud_text_draws: Vec::new(),
             line_height_px: 28,
             font_scale: 1.0,
             handle_width: 48,
@@ -230,6 +265,8 @@ impl CodeOverlay {
             render_mode: RenderMode::Lit,
             wireframe: false,
             log_viewer_open: false,
+            log_has_error: false,
+            log_retry_rect: [0, 0, 0, 0],
             log_text: String::new(),
             log_style: Vec::new(),
             log_line_count: 0,
@@ -254,7 +291,10 @@ impl CodeOverlay {
             loading_failed: false,
             busy_model_name: None,
             calm_down_active: false,
+            opaque_backdrop: false,
+            clear_background: false,
             llm_waiting_phase: None,
+            celebration_phase: None,
             speech_available,
         }
     }
@@ -263,7 +303,22 @@ impl CodeOverlay {
         self.line_count = source.lines().count() as i32;
         self.source = source;
         self.style = spans_to_styles(spans);
+        self.wrapped_source.clear();
+        self.wrapped_style.clear();
+        self.wrapped_line_count = self.line_count;
+        self.cached_wrap_width_px = 0;
+        self.cached_wrap_scale_num = 0;
+        self.cached_squiggles.clear();
         self.dirty = true;
+    }
+
+    pub fn set_error_spans(&mut self, spans: Vec<std::ops::Range<usize>>) {
+        if self.error_spans != spans {
+            self.error_spans = spans;
+            self.cached_wrap_width_px = 0;
+            self.cached_squiggles.clear();
+            self.dirty = true;
+        }
     }
 
     pub fn source(&self) -> &str {
@@ -509,6 +564,17 @@ impl CodeOverlay {
         self.hud_dirty = true;
     }
 
+    pub fn set_opaque_backdrop(&mut self, opaque: bool) {
+        if self.opaque_backdrop != opaque {
+            self.opaque_backdrop = opaque;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_clear_background(&mut self, clear: bool) {
+        self.clear_background = clear;
+    }
+
     pub fn set_llm_waiting_phase(&mut self, phase: Option<f32>) {
         let changed = match (self.llm_waiting_phase, phase) {
             (None, None) => false,
@@ -517,6 +583,18 @@ impl CodeOverlay {
         };
         if changed {
             self.llm_waiting_phase = phase;
+            self.hud_dirty = true;
+        }
+    }
+
+    pub fn set_celebration_phase(&mut self, phase: Option<f32>) {
+        let changed = match (self.celebration_phase, phase) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 0.01,
+            _ => true,
+        };
+        if changed {
+            self.celebration_phase = phase;
             self.hud_dirty = true;
         }
     }
@@ -570,9 +648,7 @@ impl CodeOverlay {
     pub fn set_active_model_highlight(&mut self, name: String) {
         if self.active_model_name != name {
             self.active_model_name = name;
-            if self.model_picker_open {
-                self.dirty = true;
-            }
+            self.dirty = true;
         }
     }
 
@@ -706,8 +782,31 @@ impl CodeOverlay {
         self.model_items.get(index).cloned()
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub fn is_log_viewer_open(&self) -> bool {
         self.log_viewer_open
+    }
+
+    pub fn is_log_retry_hit(&self, x: i32, y: i32) -> bool {
+        if !self.log_viewer_open || !self.log_has_error || self.log_retry_rect[2] <= self.log_retry_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.log_retry_rect[0] - pad
+            && x <= self.log_retry_rect[2] + pad
+            && y >= self.log_retry_rect[1] - pad
+            && y <= self.log_retry_rect[3] + pad
+    }
+
+    pub fn set_log_has_error(&mut self, has_error: bool) {
+        if self.log_has_error != has_error {
+            self.log_has_error = has_error;
+            self.dirty = true;
+            self.hud_dirty = true;
+        }
     }
 
     pub fn set_font_scale(&mut self, font_scale: f32) {
@@ -779,7 +878,12 @@ impl CodeOverlay {
     }
 
     pub fn max_scroll_y(&self, view_height: u32) -> i32 {
-        let content_height = (self.line_count + 4) * self.line_height_px;
+        let lines = if self.cached_wrap_width_px > 0 {
+            self.wrapped_line_count
+        } else {
+            self.line_count
+        };
+        let content_height = (lines + 10) * self.line_height_px;
         (content_height - view_height as i32).max(0)
     }
 
@@ -800,7 +904,7 @@ impl CodeOverlay {
     ) -> UiResult {
         let expanded_prompt = prompt_focused && has_key;
         let overlay_open = open_progress > 0.5;
-        let mut need_rebuild = self.dirty
+        let need_rebuild = self.dirty
             || self.cached_image.is_none()
             || self.cached_size != view_size
             || self.cached_scroll_y != scroll_y
@@ -813,16 +917,6 @@ impl CodeOverlay {
         // While the model grid is open and thumbnails are streaming in, avoid
         // rebuilding the entire multi-megapixel grid image more than ~3x/sec so
         // the UI thread stays responsive to touch/scroll events (no ANR).
-        if need_rebuild
-            && self.model_picker_open
-            && self.cached_image.is_some()
-            && self.cached_size == view_size
-            && self.cached_scroll_y == scroll_y
-            && self.last_thumb_rebuild.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(320))
-        {
-            need_rebuild = false;
-        }
-
         let need_hud_rebuild = self.hud_dirty
             || self.hud_image.is_none()
             || self.cached_size != view_size
@@ -869,11 +963,74 @@ impl CodeOverlay {
         } else {
             self.panel_offset_x(view_size, open_progress)
         };
+        if self.canvas.is_none() {
+            self.canvas = Some(Canvas::new(context)?);
+        }
+        if self.clear_background
+            && let Some(canvas) = self.canvas.as_mut()
+        {
+            // Clear swapchain target when the 3D viewer skipped rendering so sliding
+            // the overlay does not leave stale pixels behind.
+            canvas.begin_frame();
+            canvas.flush(context, commands, target.clone(), true)?;
+        }
         if let Some(pass) = self.gpu_pass.as_mut() {
             pass.draw(context, commands, target.clone(), offset_x)?;
         }
+        if let Some(canvas) = self.canvas.as_mut()
+            && !self.panel_text_draws.is_empty()
+        {
+            canvas.begin_frame();
+            for item in &self.panel_text_draws {
+                let view = View {
+                    font: text::default_font(),
+                    color: item.color,
+                    data: Borrowed {
+                        text: item.text.as_str(),
+                        style: &item.style,
+                    },
+                    size: None,
+                };
+                let scale_f = item.scale.num as f32 / item.scale.div.max(1) as f32;
+                let offset = xy {
+                    x: ((item.offset_px[0] + offset_x) / scale_f).round() as i32,
+                    y: (item.offset_px[1] / scale_f).round() as i32,
+                };
+                let clip = [
+                    item.clip_rect[0] + offset_x,
+                    item.clip_rect[1],
+                    item.clip_rect[2] + offset_x,
+                    item.clip_rect[3],
+                ];
+                canvas.push_text(context, &view, view_size, item.scale, offset, clip)?;
+            }
+            canvas.flush(context, commands, target.clone(), false)?;
+        }
         if let Some(pass) = self.hud_pass.as_mut() {
-            pass.draw(context, commands, target, 0.0)?;
+            pass.draw(context, commands, target.clone(), 0.0)?;
+        }
+        if let Some(canvas) = self.canvas.as_mut()
+            && !self.hud_text_draws.is_empty()
+        {
+            canvas.begin_frame();
+            for item in &self.hud_text_draws {
+                let view = View {
+                    font: text::default_font(),
+                    color: item.color,
+                    data: Borrowed {
+                        text: item.text.as_str(),
+                        style: &item.style,
+                    },
+                    size: None,
+                };
+                let scale_f = item.scale.num as f32 / item.scale.div.max(1) as f32;
+                let offset = xy {
+                    x: (item.offset_px[0] / scale_f).round() as i32,
+                    y: (item.offset_px[1] / scale_f).round() as i32,
+                };
+                canvas.push_text(context, &view, view_size, item.scale, offset, item.clip_rect)?;
+            }
+            canvas.flush(context, commands, target, false)?;
         }
         Ok(())
     }
@@ -902,6 +1059,7 @@ impl CodeOverlay {
         self.submit_rect = [0, 0, 0, 0];
         self.language_rect = [0, 0, 0, 0];
         self.code_toggle_rect = [0, 0, 0, 0];
+        self.hud_text_draws.clear();
         self.hud_prompt_rect = [0, 0, 0, 0];
         self.hud_mic_rect = [0, 0, 0, 0];
         self.hud_camera_rect = [0, 0, 0, 0];
@@ -922,6 +1080,7 @@ impl CodeOverlay {
                 self.language_rect = [lang_x0, by0, lang_x1, by1];
                 draw_language_button(
                     &mut hud_img.as_mut(),
+                    &mut self.hud_text_draws,
                     view_size,
                     lang_x0,
                     by0,
@@ -936,6 +1095,7 @@ impl CodeOverlay {
                     self.code_toggle_rect = [code_x0, by0, code_x1, by1];
                     draw_code_toggle_button(
                         &mut hud_img.as_mut(),
+                        &mut self.hud_text_draws,
                         view_size,
                         code_x0,
                         by0,
@@ -947,8 +1107,8 @@ impl CodeOverlay {
                 }
             }
 
-            // Bug icon button appears when the code overlay is open.
-            if overlay_open {
+            // Bug icon button appears when the code overlay is open (not in model grid mode).
+            if overlay_open && !self.model_picker_open {
                 let bx1 = right_edge;
                 let bx0 = (bx1 - button_size).max(0);
                 self.bug_rect = [bx0, by0, bx1, by1];
@@ -1159,6 +1319,10 @@ impl CodeOverlay {
             );
         }
 
+        if let Some(t) = self.celebration_phase {
+            draw_celebration_particles(&mut hud_img.as_mut(), view_size, t);
+        }
+
         if self.calm_down_active {
             let cx = view_size.x as i32 / 2;
             let cy = view_size.y as i32 / 2;
@@ -1236,6 +1400,7 @@ impl CodeOverlay {
         prompt_focused: bool,
         ime_height_px: i32,
     ) {
+        self.panel_text_draws.clear();
         let font = text::default_font();
         let base_pixel_height = (view_size.y / 56).clamp(24, 56) as f32;
         let target_pixel_height = (base_pixel_height * self.font_scale)
@@ -1261,11 +1426,20 @@ impl CodeOverlay {
 
         let mut img = Image::fill(
             view_size,
-            rgba8 {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0,
+            if self.opaque_backdrop {
+                rgba8 {
+                    r: 22,
+                    g: 27,
+                    b: 34,
+                    a: 255,
+                }
+            } else {
+                rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                }
             },
         );
 
@@ -1318,6 +1492,7 @@ impl CodeOverlay {
                 let max_sx1 = cx0 - 16;
                 self.status_rect = draw_status_pill(
                     &mut img.as_mut(),
+                    &mut self.panel_text_draws,
                     view_size,
                     scale,
                     line_height_px,
@@ -1348,16 +1523,14 @@ impl CodeOverlay {
             let max_lines = ((py1 - py0) / line_height_px.max(1)).max(1) as usize;
             let start = wrapped.len().saturating_sub(max_lines);
             let visible = wrapped[start..].join("\n");
-            let mut prompt_view = text::text(&visible);
-            prompt_view.paint(
-                img.as_mut(),
-                view_size,
+            self.panel_text_draws.push(QueuedText {
+                text: visible,
+                style: Vec::new(),
+                color: text::default_color(),
                 scale,
-                xy {
-                    x: px0 / scale,
-                    y: py0 / scale,
-                },
-            );
+                offset_px: [px0 as f32, py0 as f32],
+                clip_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
+            });
 
             premultiply_alpha(&mut img.as_mut());
             self.cached_size = view_size;
@@ -1381,7 +1554,7 @@ impl CodeOverlay {
                     r: 22,
                     g: 27,
                     b: 34,
-                    a: 215,
+                    a: if self.opaque_backdrop { 255 } else { 215 },
                 },
             );
 
@@ -1567,7 +1740,40 @@ impl CodeOverlay {
                     let is_compiling = self.compiling_thumbnails.contains(item);
                     let is_busy_prompt = self.busy_model_name.as_deref() == Some(item.as_str());
                     let is_failed = self.failed_thumbnails.contains(item);
-                    if is_active {
+                    if is_busy_prompt {
+                        // Draw the glowing orange waiting ring even when this model is also active
+                        // so leaving to the grid clearly shows generation is still in progress.
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            cx0 - 6,
+                            cy0 - 6,
+                            cx1 + 6,
+                            cy1 + 6,
+                            corner + 4,
+                            rgba8 {
+                                r: 255,
+                                g: 145,
+                                b: 64,
+                                a: 255,
+                            },
+                        );
+                        if is_active {
+                            fill_rounded_rect(
+                                &mut img.as_mut(),
+                                cx0 - 2,
+                                cy0 - 2,
+                                cx1 + 2,
+                                cy1 + 2,
+                                corner + 1,
+                                rgba8 {
+                                    r: 92,
+                                    g: 175,
+                                    b: 255,
+                                    a: 255,
+                                },
+                            );
+                        }
+                    } else if is_active {
                         fill_rounded_rect(
                             &mut img.as_mut(),
                             cx0 - 3,
@@ -1579,21 +1785,6 @@ impl CodeOverlay {
                                 r: 92,
                                 g: 175,
                                 b: 255,
-                                a: 255,
-                            },
-                        );
-                    } else if is_busy_prompt {
-                        fill_rounded_rect(
-                            &mut img.as_mut(),
-                            cx0 - 4,
-                            cy0 - 4,
-                            cx1 + 4,
-                            cy1 + 4,
-                            corner + 3,
-                            rgba8 {
-                                r: 255,
-                                g: 145,
-                                b: 64,
                                 a: 255,
                             },
                         );
@@ -1715,6 +1906,7 @@ impl CodeOverlay {
                         );
                         draw_cell_stem_label(
                             &mut img.as_mut(),
+                            &mut self.panel_text_draws,
                             view_size,
                             font[0].units_per_em() as u32,
                             item,
@@ -1748,6 +1940,7 @@ impl CodeOverlay {
                         }
                         draw_cell_stem_label(
                             &mut img.as_mut(),
+                            &mut self.panel_text_draws,
                             view_size,
                             font[0].units_per_em() as u32,
                             item,
@@ -1759,6 +1952,7 @@ impl CodeOverlay {
                         // Pending / uncached thumbnail: still show the model name.
                         draw_cell_stem_label(
                             &mut img.as_mut(),
+                            &mut self.panel_text_draws,
                             view_size,
                             font[0].units_per_em() as u32,
                             item,
@@ -1782,20 +1976,103 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
-                let mut log_view = View::new(Borrowed {
-                    text: self.log_text.as_str(),
-                    style: &self.log_style,
-                });
-                log_view.paint(
-                    img.as_mut(),
-                    view_size,
+                self.panel_text_draws.push(QueuedText {
+                    text: self.log_text.clone(),
+                    style: self.log_style.clone(),
+                    color: text::default_color(),
                     scale,
-                    xy {
-                        x: text_left / scale,
-                        y: (top_inset + 140 - self.log_scroll_y) / scale,
-                    },
-                );
-            } else if self.loading_model_name.is_some() {
+                    offset_px: [text_left as f32, (top_inset + 140 - self.log_scroll_y) as f32],
+                    clip_rect: [
+                        handle_w as f32,
+                        (top_inset + 128) as f32,
+                        view_size.x as f32,
+                        view_size.y as f32,
+                    ],
+                });
+                if self.log_has_error {
+                    let btn_h = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+                    let btn_w = btn_h * 2;
+                    let bx0 = (view_size.x as i32 - btn_w) / 2;
+                    let bx1 = bx0 + btn_w;
+                    let by1 = view_size.y as i32 - bottom_inset;
+                    let by0 = (by1 - btn_h).max(0);
+                    self.log_retry_rect = [bx0, by0, bx1, by1];
+                    fill_rounded_rect(
+                        &mut img.as_mut(),
+                        bx0,
+                        by0,
+                        bx1,
+                        by1,
+                        btn_h / 2,
+                        rgba8 {
+                            r: 220,
+                            g: 78,
+                            b: 64,
+                            a: 245,
+                        },
+                    );
+                    let cx = (bx0 + bx1) / 2;
+                    let cy = (by0 + by1) / 2;
+                    let r = (btn_h / 4).max(16) as f32;
+                    // Circular retry arrow icon (language-independent).
+                    let segments = 20;
+                    let mut prev: Option<(i32, i32)> = None;
+                    for i in 0..=segments {
+                        let angle = -0.5 + (i as f32 / segments as f32) * 5.0;
+                        let px = (cx as f32 + angle.cos() * r).round() as i32;
+                        let py = (cy as f32 + angle.sin() * r).round() as i32;
+                        if let Some((x0, y0)) = prev {
+                            draw_line(
+                                &mut img.as_mut(),
+                                x0,
+                                y0,
+                                px,
+                                py,
+                                5.0,
+                                rgba8 {
+                                    r: 255,
+                                    g: 255,
+                                    b: 255,
+                                    a: 255,
+                                },
+                            );
+                        }
+                        prev = Some((px, py));
+                    }
+                    if let Some((ax, ay)) = prev {
+                        draw_line(
+                            &mut img.as_mut(),
+                            ax,
+                            ay,
+                            ax - (r * 0.45) as i32,
+                            ay - (r * 0.25) as i32,
+                            5.0,
+                            rgba8 {
+                                r: 255,
+                                g: 255,
+                                b: 255,
+                                a: 255,
+                            },
+                        );
+                        draw_line(
+                            &mut img.as_mut(),
+                            ax,
+                            ay,
+                            ax - (r * 0.1) as i32,
+                            ay - (r * 0.55) as i32,
+                            5.0,
+                            rgba8 {
+                                r: 255,
+                                g: 255,
+                                b: 255,
+                                a: 255,
+                            },
+                        );
+                    }
+                } else {
+                    self.log_retry_rect = [0, 0, 0, 0];
+                }
+            } else if self.loading_model_name.is_some() && !self.loading_failed {
                 // App contract: never show a mismatched previous 3D model behind new code.
                 // Paint an opaque dark backdrop with the incoming model's thumbnail centered.
                 fill_rect(
@@ -1864,16 +2141,14 @@ impl CodeOverlay {
                         let label_w = stem.chars().count() as i32 * (label_px as i32 * 3 / 5);
                         let label_x = ((tx0 + tx1 - label_w) / 2).max(tx0 + 12);
                         let label_y = ty1 - label_px as i32 - 24;
-                        let mut label_view = text::text(stem);
-                        label_view.paint(
-                            img.as_mut(),
-                            view_size,
-                            label_scale,
-                            xy {
-                                x: label_x / label_scale,
-                                y: label_y / label_scale,
-                            },
-                        );
+                        self.panel_text_draws.push(QueuedText {
+                            text: stem.to_string(),
+                            style: Vec::new(),
+                            color: text::default_color(),
+                            scale: label_scale,
+                            offset_px: [label_x as f32, label_y as f32],
+                            clip_rect: [tx0 as f32, ty0 as f32, tx1 as f32, ty1 as f32],
+                        });
 
                         // AI retry pill integrated right below the failed preview tile.
                         let pill_h = (thumb_size / 4).clamp(76, 108);
@@ -2079,19 +2354,132 @@ impl CodeOverlay {
                     }
                 }
             } else {
-                let mut view = View::new(Borrowed {
-                    text: self.source.as_str(),
-                    style: &self.style,
-                });
-                view.paint(
-                    img.as_mut(),
-                    view_size,
+                let button_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+                let header_y0 = top_inset + button_size + 12;
+                let header_h = (line_height_px + 20).clamp(48, 84);
+                let code_top = header_y0 + header_h + 12;
+
+                let available_width = (view_size.x as i32 - text_left - 24).max(160);
+                if self.cached_wrap_width_px != available_width
+                    || self.cached_wrap_scale_num != scale.num
+                {
+                    let scale_f = scale.num as f32 / scale.div.max(1) as f32;
+                    let face = &font[0];
+                    let fallback = approx_char_w as f32;
+                    let (wrapped_text, wrapped_style, wrapped_lines, squiggles) =
+                        wrap_source_with_styles_px(
+                            &self.source,
+                            &self.style,
+                            &self.error_spans,
+                            |ch| {
+                                face.glyph_index(ch)
+                                    .and_then(|gid| face.glyph_hor_advance(gid))
+                                    .map(|adv| adv as f32 * scale_f)
+                                    .unwrap_or(fallback)
+                            },
+                            available_width as f32,
+                        );
+                    self.wrapped_source = wrapped_text;
+                    self.wrapped_style = wrapped_style;
+                    self.wrapped_line_count = wrapped_lines;
+                    self.cached_squiggles = squiggles;
+                    self.cached_wrap_width_px = available_width;
+                    self.cached_wrap_scale_num = scale.num;
+                }
+
+                self.panel_text_draws.push(QueuedText {
+                    text: self.wrapped_source.clone(),
+                    style: self.wrapped_style.clone(),
+                    color: text::default_color(),
                     scale,
-                    xy {
-                        x: text_left / scale,
-                        y: (top_inset - scroll_y) / scale,
+                    offset_px: [text_left as f32, (code_top - scroll_y) as f32],
+                    clip_rect: [
+                        handle_w as f32,
+                        (code_top - 4) as f32,
+                        view_size.x as f32,
+                        view_size.y as f32,
+                    ],
+                });
+
+                // Draw red wavy squiggles under error spans in visible lines.
+                let squiggle_color = rgba8 {
+                    r: 255,
+                    g: 82,
+                    b: 82,
+                    a: 255,
+                };
+                for &(line_idx, sx0, sx1) in &self.cached_squiggles {
+                    let y_base = code_top - scroll_y + (line_idx + 1) * line_height_px - 3;
+                    if y_base < code_top - 8 || y_base > view_size.y as i32 + 8 {
+                        continue;
+                    }
+                    let x0 = text_left + sx0;
+                    let x1 = (text_left + sx1).max(x0 + 24).min(view_size.x as i32 - 8);
+                    draw_squiggle(&mut img.as_mut(), x0, x1, y_base, squiggle_color);
+                }
+
+                // Solid slate header backdrop above the code area so scrolled lines tuck underneath.
+                fill_rect(
+                    &mut img.as_mut(),
+                    handle_w,
+                    0,
+                    view_size.x as i32,
+                    code_top - 4,
+                    rgba8 {
+                        r: 22,
+                        g: 27,
+                        b: 34,
+                        a: 240,
                     },
                 );
+                if !self.active_model_name.is_empty() {
+                    let label = self
+                        .active_model_name
+                        .strip_suffix(".ulam")
+                        .unwrap_or(&self.active_model_name);
+                    let pill_x0 = text_left;
+                    let pill_w = ((label.chars().count() as i32 * approx_char_w) + 36)
+                        .clamp(120, (view_size.x as i32 - text_left - 36).max(120));
+                    let pill_x1 = pill_x0 + pill_w;
+                    let pill_y0 = header_y0;
+                    let pill_y1 = pill_y0 + header_h;
+                    fill_rounded_rect(
+                        &mut img.as_mut(),
+                        pill_x0,
+                        pill_y0,
+                        pill_x1,
+                        pill_y1,
+                        header_h / 2,
+                        rgba8 {
+                            r: 40,
+                            g: 52,
+                            b: 70,
+                            a: 245,
+                        },
+                    );
+                    let title_style = vec![Attribute {
+                        range: 0..label.len(),
+                        attribute: Style {
+                            color: rgb {
+                                r: srgb_to_linear(220),
+                                g: srgb_to_linear(235),
+                                b: srgb_to_linear(255),
+                            },
+                            style: FontStyle::Normal,
+                        },
+                    }];
+                    self.panel_text_draws.push(QueuedText {
+                        text: label.to_string(),
+                        style: title_style,
+                        color: text::default_color(),
+                        scale,
+                        offset_px: [
+                            (pill_x0 + 18) as f32,
+                            (pill_y0 + (header_h - line_height_px) / 2) as f32,
+                        ],
+                        clip_rect: [pill_x0 as f32, pill_y0 as f32, pill_x1 as f32, pill_y1 as f32],
+                    });
+                }
             }
         }
 
@@ -2239,27 +2627,24 @@ impl CodeOverlay {
                 let max_lines = (((py1 - py0) - inner_pad * 2) / line_height_px.max(1)).max(1) as usize;
                 let start = wrapped.len().saturating_sub(max_lines);
                 let visible = wrapped[start..].join("\n");
-                let mut prompt_view = text::text(&visible);
-                prompt_view.paint(
-                    img.as_mut(),
-                    view_size,
+                self.panel_text_draws.push(QueuedText {
+                    text: visible,
+                    style: Vec::new(),
+                    color: text::default_color(),
                     scale,
-                    xy {
-                        x: (px0 + inner_pad) / scale,
-                        y: (py0 + inner_pad) / scale,
-                    },
-                );
+                    offset_px: [(px0 + inner_pad) as f32, (py0 + inner_pad) as f32],
+                    clip_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
+                });
             } else {
-                let mut prompt_view = text::text(&display_text);
-                prompt_view.paint(
-                    img.as_mut(),
-                    view_size,
+                let pill_scale_f = scale.num as f32 / scale.div.max(1) as f32;
+                self.panel_text_draws.push(QueuedText {
+                    text: display_text,
+                    style: Vec::new(),
+                    color: text::default_color(),
                     scale,
-                    xy {
-                        x: (px0 + 36) / scale,
-                        y: pill_text_y,
-                    },
-                );
+                    offset_px: [(px0 + 36) as f32, pill_text_y as f32 * pill_scale_f],
+                    clip_rect: [px0 as f32, py0 as f32, px1 as f32, py1 as f32],
+                });
             }
 
             // Circular Material camera button to the left of the mic button.
@@ -2385,13 +2770,14 @@ impl CodeOverlay {
 
         // Optional status line / icon button right above the prompt bar
         // (skip when the loading-error screen is already showing the integrated AI retry pill).
-        if !status.is_empty() && !(self.loading_model_name.is_some() && self.loading_failed) {
+        if !status.is_empty() {
             let status_h = (target_pixel_height as i32 * 2).clamp(48, 72);
             let sy1 = py0 - 16;
             let sy0 = (sy1 - status_h).max(0);
             let max_sx1 = view_size.x as i32 - 28;
             self.status_rect = draw_status_pill(
                 &mut img.as_mut(),
+                &mut self.panel_text_draws,
                 view_size,
                 scale,
                 line_height_px,
@@ -2402,6 +2788,22 @@ impl CodeOverlay {
                 approx_char_w,
                 status,
             );
+        }
+
+        // Clip scrolled code text above the bottom prompt bar / status pill so GPU text
+        // never bleeds over footer controls.
+        let mut code_clip_bottom = view_size.y as f32;
+        if self.prompt_rect[1] > 0 {
+            code_clip_bottom = code_clip_bottom.min((self.prompt_rect[1] - 12) as f32);
+        }
+        if self.status_rect[1] > 0 {
+            code_clip_bottom = code_clip_bottom.min((self.status_rect[1] - 12) as f32);
+        }
+        if code_clip_bottom < view_size.y as f32
+            && let Some(code_item) = self.panel_text_draws.first_mut()
+            && code_item.clip_rect[3] >= view_size.y as f32
+        {
+            code_item.clip_rect[3] = code_clip_bottom.max(code_item.clip_rect[1]);
         }
 
         premultiply_alpha(&mut img.as_mut());
@@ -2421,7 +2823,8 @@ impl CodeOverlay {
 #[allow(clippy::too_many_arguments)]
 fn draw_status_pill(
     target: &mut Image<&mut [rgba8]>,
-    view_size: size,
+    text_draws: &mut Vec<QueuedText>,
+    _view_size: size,
     scale: Ratio,
     line_height_px: i32,
     x0: i32,
@@ -2554,16 +2957,14 @@ fn draw_status_pill(
             a: 235,
         },
     );
-    let mut label_view = text::text(status);
-    label_view.paint(
-        target.as_mut(),
-        view_size,
+    text_draws.push(QueuedText {
+        text: status.to_string(),
+        style: Vec::new(),
+        color: text::default_color(),
         scale,
-        xy {
-            x: (x0 + 20) / scale,
-            y: (y0 + (status_h - line_height_px) / 2) / scale,
-        },
-    );
+        offset_px: [(x0 + 20) as f32, (y0 + (status_h - line_height_px) / 2) as f32],
+        clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+    });
     [x0, y0, x1, y1]
 }
 
@@ -2860,7 +3261,8 @@ fn blit_thumbnail(
 
 fn draw_code_toggle_button(
     target: &mut Image<&mut [rgba8]>,
-    view_size: size,
+    text_draws: &mut Vec<QueuedText>,
+    _view_size: size,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -2908,21 +3310,20 @@ fn draw_code_toggle_button(
     let approx_w = (label_px as i32 * 6) / 10;
     let label_x = (x0 + x1 - approx_w * 2) / 2;
     let label_y = y0 + (y1 - y0 - label_px as i32) / 2;
-    let mut label_view = text::text(label);
-    label_view.paint(
-        target.as_mut(),
-        view_size,
-        label_scale,
-        xy {
-            x: label_x / label_scale,
-            y: label_y / label_scale,
-        },
-    );
+    text_draws.push(QueuedText {
+        text: label.to_string(),
+        style: Vec::new(),
+        color: text::default_color(),
+        scale: label_scale,
+        offset_px: [label_x as f32, label_y as f32],
+        clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+    });
 }
 
 fn draw_language_button(
     target: &mut Image<&mut [rgba8]>,
-    view_size: size,
+    text_draws: &mut Vec<QueuedText>,
+    _view_size: size,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -3000,21 +3401,20 @@ fn draw_language_button(
     let approx_w = (label_px as i32 * 6) / 10;
     let label_x = (x0 + x1 - approx_w * 2) / 2;
     let label_y = y0 + (y1 - y0) / 5;
-    let mut label_view = text::text(language.code());
-    label_view.paint(
-        target.as_mut(),
-        view_size,
-        label_scale,
-        xy {
-            x: label_x / label_scale,
-            y: label_y / label_scale,
-        },
-    );
+    text_draws.push(QueuedText {
+        text: language.code().to_string(),
+        style: Vec::new(),
+        color: text::default_color(),
+        scale: label_scale,
+        offset_px: [label_x as f32, label_y as f32],
+        clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+    });
 }
 
 fn draw_cell_stem_label(
-    img: &mut Image<&mut [rgba8]>,
-    view_size: size,
+    _img: &mut Image<&mut [rgba8]>,
+    text_draws: &mut Vec<QueuedText>,
+    _view_size: size,
     units_per_em: u32,
     item: &str,
     cx0: i32,
@@ -3034,16 +3434,14 @@ fn draw_cell_stem_label(
     let label_w = display_label.chars().count() as i32 * approx_w;
     let label_x = ((cx0 + cx1 - label_w) / 2).max(cx0 + 6);
     let label_y = cy1 - label_px as i32 - 14;
-    let mut label_view = text::text(&display_label);
-    label_view.paint(
-        img.as_mut(),
-        view_size,
-        label_scale,
-        xy {
-            x: label_x / label_scale,
-            y: label_y / label_scale,
-        },
-    );
+    text_draws.push(QueuedText {
+        text: display_label,
+        style: Vec::new(),
+        color: text::default_color(),
+        scale: label_scale,
+        offset_px: [label_x as f32, label_y as f32],
+        clip_rect: [cx0 as f32, (cy1 - label_px as i32 - 32) as f32, cx1 as f32, cy1 as f32],
+    });
 }
 
 fn draw_cross_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, radius: i32) {
@@ -3945,6 +4343,131 @@ fn draw_mic_button(
     );
 }
 
+fn draw_squiggle(target: &mut Image<&mut [rgba8]>, x0: i32, x1: i32, y_base: i32, color: rgba8) {
+    let wave_step = 6i32;
+    let mut x = x0;
+    let mut up = false;
+    while x < x1 {
+        let nx = (x + wave_step).min(x1);
+        let y0 = y_base + if up { -2 } else { 2 };
+        let y1 = y_base + if up { 2 } else { -2 };
+        draw_line(target, x, y0, nx, y1, 2.2, color);
+        x = nx;
+        up = !up;
+    }
+}
+
+fn wrap_source_with_styles_px(
+    source: &str,
+    styles: &[Attribute<Style>],
+    error_spans: &[std::ops::Range<usize>],
+    char_w: impl Fn(char) -> f32,
+    max_width_px: f32,
+) -> (String, Vec<Attribute<Style>>, i32, Vec<(i32, i32, i32)>) {
+    let max_width_px = max_width_px.max(120.0);
+    let is_break_after = |ch: char| -> bool {
+        matches!(
+            ch,
+            ' ' | '\t' | ',' | '(' | ')' | '{' | '}' | '[' | ']' | ';' | ':' | '/' | '='
+        )
+    };
+
+    let mut wrapped = String::with_capacity(source.len() + source.len() / 40 + 16);
+    let mut byte_map = vec![0usize; source.len() + 1];
+    let mut line_count: i32 = 1;
+    let mut line_width: f32 = 0.0;
+    // Candidate break inside `wrapped`: (wrapped_byte_pos, width_at_break, orig_byte_pos_after)
+    let mut last_break: Option<(usize, f32, usize)> = None;
+
+    for (orig_idx, ch) in source.char_indices() {
+        byte_map[orig_idx] = wrapped.len();
+        if ch == '\n' {
+            wrapped.push('\n');
+            line_width = 0.0;
+            last_break = None;
+            line_count += 1;
+            continue;
+        }
+        let w = char_w(ch);
+        if line_width + w > max_width_px && line_width > 0.0 {
+            if let Some((break_pos, width_at_break, _)) = last_break {
+                // Insert newline at the last clean word/delimiter boundary.
+                wrapped.insert(break_pos, '\n');
+                // Bump byte_map entries that landed at or after break_pos.
+                for mapped in byte_map[..=orig_idx].iter_mut() {
+                    if *mapped >= break_pos {
+                        *mapped += 1;
+                    }
+                }
+                line_width = (line_width - width_at_break).max(0.0);
+                last_break = None;
+                line_count += 1;
+            } else {
+                // Single token wider than the whole line: hard-wrap.
+                wrapped.push('\n');
+                line_width = 0.0;
+                last_break = None;
+                line_count += 1;
+                byte_map[orig_idx] = wrapped.len();
+            }
+        }
+        wrapped.push(ch);
+        line_width += w;
+        if is_break_after(ch) {
+            last_break = Some((wrapped.len(), line_width, orig_idx + ch.len_utf8()));
+        }
+    }
+    byte_map[source.len()] = wrapped.len();
+
+    let mut mapped_styles = Vec::with_capacity(styles.len());
+    for span in styles {
+        let start = byte_map[span.range.start.min(source.len())];
+        let end = byte_map[span.range.end.min(source.len())];
+        if start < end {
+            mapped_styles.push(Attribute {
+                range: start..end,
+                attribute: span.attribute,
+            });
+        }
+    }
+
+    // Compute exact pixel ranges for error squiggles on each wrapped line.
+    let mut squiggles = Vec::new();
+    for err_span in error_spans {
+        let s = byte_map[err_span.start.min(source.len())];
+        let e = byte_map[err_span.end.min(source.len())].max((s + 1).min(wrapped.len()));
+        let mut line_idx: i32 = 0;
+        let mut x: f32 = 0.0;
+        let mut cur_start: Option<(i32, i32)> = None;
+        for (idx, ch) in wrapped.char_indices() {
+            if idx >= s && cur_start.is_none() {
+                cur_start = Some((line_idx, x.round() as i32));
+            }
+            if idx >= e {
+                if let Some((l, sx0)) = cur_start.take() {
+                    squiggles.push((l, sx0, x.round() as i32));
+                }
+                break;
+            }
+            if ch == '\n' {
+                if let Some((l, sx0)) = cur_start.take() {
+                    squiggles.push((l, sx0, x.round() as i32));
+                    cur_start = Some((line_idx + 1, 0));
+                }
+                line_idx += 1;
+                x = 0.0;
+            } else {
+                x += char_w(ch);
+            }
+        }
+        if let Some((l, sx0)) = cur_start {
+            squiggles.push((l, sx0, x.round() as i32));
+        }
+    }
+
+    (wrapped, mapped_styles, line_count, squiggles)
+}
+
 fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
@@ -3980,6 +4503,62 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+fn draw_celebration_particles(target: &mut Image<&mut [rgba8]>, view_size: size, progress: f32) {
+    let t = progress.clamp(0.0, 1.0);
+    let fade = (1.0 - t * t).clamp(0.0, 1.0);
+    let alpha = (fade * 255.0).round() as u8;
+    if alpha == 0 {
+        return;
+    }
+    let cx = view_size.x as f32 * 0.5;
+    let cy = view_size.y as f32 * 0.45;
+    let max_radius = view_size.x.min(view_size.y) as f32 * 0.44;
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let palette = [
+        (255u8, 214u8, 70u8),  // gold
+        (92u8, 196u8, 255u8),  // sky blue
+        (108u8, 232u8, 170u8), // mint
+        (255u8, 128u8, 148u8), // coral
+        (196u8, 148u8, 255u8), // lavender
+        (255u8, 176u8, 72u8),  // orange
+    ];
+    let count = 36usize;
+    for i in 0..count {
+        let fi = i as f32;
+        let angle = (fi / count as f32) * std::f32::consts::TAU
+            + ((i * 7) % 5) as f32 * 0.11;
+        let speed_scale = 0.48 + ((i * 13) % 10) as f32 * 0.065;
+        let r = max_radius * speed_scale * ease;
+        let gravity = t * t * view_size.y as f32 * 0.06;
+        let px = (cx + angle.cos() * r).round() as i32;
+        let py = (cy + angle.sin() * r + gravity).round() as i32;
+        let size_px = (12.0 + ((i * 5) % 4) as f32 * 5.0) * (1.0 - t * 0.45);
+        let half = (size_px * 0.5).max(3.0).round() as i32;
+        let (cr, cg, cb) = palette[i % palette.len()];
+        let color = rgba8 {
+            r: cr,
+            g: cg,
+            b: cb,
+            a: alpha,
+        };
+        if i % 3 == 0 {
+            // Soft diamond sparkle
+            fill_rounded_rect(target, px - half, py - 2, px + half, py + 2, 2, color);
+            fill_rounded_rect(target, px - 2, py - half, px + 2, py + half, 2, color);
+        } else {
+            fill_rounded_rect(
+                target,
+                px - half,
+                py - half,
+                px + half,
+                py + half,
+                half,
+                color,
+            );
+        }
+    }
 }
 
 fn fill_rect(target: &mut Image<&mut [rgba8]>, x0: i32, y0: i32, x1: i32, y1: i32, color: rgba8) {
