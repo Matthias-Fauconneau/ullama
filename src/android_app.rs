@@ -1549,6 +1549,43 @@ impl UllamaWidget {
         true
     }
 
+    fn waiting_tip(&self, step: usize) -> &'static str {
+        match self.speech_language {
+            SpeechLanguage::French => match step % 6 {
+                0 => "1/6 - On imagine la forme...",
+                1 => "2/6 - Astuce: les courbes lissent la 3D",
+                2 => "3/6 - Astuce: la symetrie accelere tout",
+                3 => "4/6 - Astuce: les normales guident la lumiere",
+                4 => "5/6 - Astuce: rugosite = mat ou brillant",
+                _ => "6/6 - Derniers reglages et rendu...",
+            },
+            SpeechLanguage::German => match step % 6 {
+                0 => "1/6 - Form wird entworfen...",
+                1 => "2/6 - Tipp: Kurven machen 3D weich",
+                2 => "3/6 - Tipp: Symmetrie spart Arbeit",
+                3 => "4/6 - Tipp: Normalen lenken das Licht",
+                4 => "5/6 - Tipp: Rauheit = matt oder glanz",
+                _ => "6/6 - Letzter Schliff und Render...",
+            },
+            SpeechLanguage::Spanish => match step % 6 {
+                0 => "1/6 - Imaginando la forma...",
+                1 => "2/6 - Consejo: las curvas suavizan el 3D",
+                2 => "3/6 - Consejo: la simetria ayuda mucho",
+                3 => "4/6 - Consejo: las normales guian la luz",
+                4 => "5/6 - Consejo: rugosidad = mate o brillo",
+                _ => "6/6 - Ultimos retoques y render...",
+            },
+            SpeechLanguage::English => match step % 6 {
+                0 => "1/6 - Sketching the shape...",
+                1 => "2/6 - Tip: curves make 3D smooth",
+                2 => "3/6 - Tip: symmetry saves shapes",
+                3 => "4/6 - Tip: normals guide the light",
+                4 => "5/6 - Tip: roughness = matte or shiny",
+                _ => "6/6 - Finishing touches & render...",
+            },
+        }
+    }
+
     fn submit_request(&mut self, prompt: String, image_jpeg: Option<Vec<u8>>) {
         if self.llm_busy {
             return;
@@ -1574,7 +1611,7 @@ impl UllamaWidget {
         self.prompt.clear();
         self.prompt_focused = false;
         android_intent::hide_prompt_keyboard(&self.android_app);
-        self.status = "Asking oracle-relay...".to_string();
+        self.status = self.waiting_tip(0).to_string();
 
         let tx = self.bg_tx.clone();
         let Ok(trigger) = self.trigger.try_clone() else {
@@ -1781,7 +1818,7 @@ impl UllamaWidget {
                         source: new_source.clone(),
                         path: script_path.clone(),
                     });
-                    let _ = tx.send(BackgroundEvent::Status("JIT compiling...".to_string()));
+                    let _ = tx.send(BackgroundEvent::Status("building_3d".to_string()));
                     let _ = ui::trigger(&trigger);
                     let (compile_result, compile_latency_ms) =
                         harness::measure_duration(|| {
@@ -2357,7 +2394,20 @@ impl Widget for UllamaWidget {
                         }
                     }
                     BackgroundEvent::Status(msg) => {
-                        self.status = msg;
+                        if let Some(rest) = msg.strip_prefix("step:") {
+                            let step_num = rest
+                                .split('/')
+                                .next()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            self.status = self.waiting_tip(step_num.saturating_sub(1)).to_string();
+                        } else if msg == "finishing" || msg == "building_3d" {
+                            self.status = self.waiting_tip(5).to_string();
+                        } else if msg.starts_with("Fallback: asking ") {
+                            self.status = self.waiting_tip(1).to_string();
+                        } else {
+                            self.status = msg;
+                        }
                         need_paint = true;
                     }
                     BackgroundEvent::Error(err) => {

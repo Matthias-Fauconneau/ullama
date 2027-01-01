@@ -1428,7 +1428,7 @@ pub fn run_turn_with_dep_verifier(
     for step in 0..MAX_HARNESS_STEPS {
         if step > 0 {
             on_event(HarnessEvent::Status(format!(
-                "Agent step {}/{MAX_HARNESS_STEPS}...",
+                "step:{}/{MAX_HARNESS_STEPS}",
                 step + 1
             )));
         }
@@ -1436,6 +1436,10 @@ pub fn run_turn_with_dep_verifier(
         let (assistant_text, used_model) = call_model(history)?;
         last_model = used_model;
         history.push(HarnessMessage::text("assistant", assistant_text.clone()));
+
+        if step + 1 == MAX_HARNESS_STEPS {
+            on_event(HarnessEvent::Status("finishing".to_string()));
+        }
 
         let commands = parse_commands(&assistant_text);
         let mut feedback_sections = Vec::new();
