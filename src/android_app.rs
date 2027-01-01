@@ -290,7 +290,7 @@ enum BackgroundEvent {
     CompileProgress(f32),
     CompileErrors {
         path: PathBuf,
-        spans: Vec<std::ops::Range<usize>>,
+        errors: Vec<crate::code_overlay::CodeError>,
     },
     ScriptUpdated {
         source: String,
@@ -440,19 +440,22 @@ fn compile_ulam_source_to_glb(
     )
 }
 
-fn extract_error_spans_for_source(
+fn extract_code_errors_for_source(
     source: &str,
     active_name: &str,
     error_text: &str,
-) -> Vec<std::ops::Range<usize>> {
-    let mut spans = Vec::new();
+) -> Vec<crate::code_overlay::CodeError> {
+    let mut errors = Vec::new();
     let prefix = format!("{active_name}:");
     for line in error_text.lines() {
-        let Some(rest) = line.trim().strip_prefix(&prefix) else {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(&prefix) else {
             continue;
         };
-        let mut parts = rest.split(':');
-        let (Some(line_str), Some(col_str)) = (parts.next(), parts.next()) else {
+        let mut parts = rest.splitn(3, ':');
+        let (Some(line_str), Some(col_str), message_opt) =
+            (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
         let (Ok(line_num), Ok(col_num)) = (line_str.parse::<usize>(), col_str.parse::<usize>())
@@ -462,26 +465,41 @@ fn extract_error_spans_for_source(
         if line_num == 0 {
             continue;
         }
+        let message = message_opt
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(trimmed)
+            .to_string();
         let mut byte_offset = 0usize;
-        let mut found = false;
+        let mut matched_span = None;
         for (idx, src_line) in source.split('\n').enumerate() {
             if idx + 1 == line_num {
                 let col_offset = col_num.saturating_sub(1).min(src_line.len());
                 let start = (byte_offset + col_offset).min(source.len());
                 let end = (byte_offset + src_line.len()).max((start + 1).min(source.len()));
                 if start < end {
-                    spans.push(start..end);
+                    matched_span = Some(start..end);
+                } else {
+                    matched_span = Some(0..0);
                 }
-                found = true;
                 break;
             }
             byte_offset += src_line.len() + 1;
         }
-        if !found && !source.is_empty() {
-            spans.push(0..1);
+        match matched_span {
+            Some(span) if !span.is_empty() => {
+                errors.push(crate::code_overlay::CodeError { span, message });
+            }
+            None if !source.is_empty() => {
+                errors.push(crate::code_overlay::CodeError {
+                    span: 0..1,
+                    message,
+                });
+            }
+            _ => {}
         }
     }
-    spans
+    errors
 }
 
 fn compile_ulam_source_to_glb_with_progress(
@@ -1317,6 +1335,8 @@ struct UllamaWidget {
     conversation_histories: std::collections::HashMap<PathBuf, Vec<HarnessMessage>>,
     prompt: String,
     prompt_focused: bool,
+    rename_focused: bool,
+    rename_text: String,
     ime_height_px: i32,
     llm_busy: bool,
     llm_wait_start: Option<Instant>,
@@ -1563,6 +1583,109 @@ impl UllamaWidget {
             }
         }
         false
+    }
+
+    fn cancel_model_rename(&mut self) {
+        self.rename_focused = false;
+        self.rename_text.clear();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_rename_text(None);
+        }
+        android_intent::hide_prompt_keyboard(&self.android_app);
+    }
+
+    fn rename_model_files(&mut self, old_path: &Path, new_path: &Path) -> std::io::Result<()> {
+        std::fs::rename(old_path, new_path)?;
+        for ext in ["glb", "glb.sha256"] {
+            let old_sidecar = old_path.with_extension(ext);
+            let new_sidecar = new_path.with_extension(ext);
+            if old_sidecar.exists() {
+                let _ = std::fs::rename(&old_sidecar, &new_sidecar);
+            }
+        }
+        let thumb_dir = self.data_dir.join("thumbnails");
+        if let (Some(old_stem), Some(new_stem)) = (
+            old_path.file_stem().and_then(|s| s.to_str()),
+            new_path.file_stem().and_then(|s| s.to_str()),
+        ) {
+            let old_thumb = thumb_dir.join(format!("{old_stem}.rgba"));
+            let new_thumb = thumb_dir.join(format!("{new_stem}.rgba"));
+            if old_thumb.exists() {
+                let _ = std::fs::rename(&old_thumb, &new_thumb);
+            }
+        }
+        if let Some(history) = self.conversation_histories.remove(old_path) {
+            self.conversation_histories
+                .insert(new_path.to_path_buf(), history);
+        }
+        let old_name = old_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_name = new_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if self.script_path == old_path {
+            self.script_path = new_path.to_path_buf();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.rename_thumbnail(&old_name, &new_name);
+                overlay.set_active_model_highlight(new_name);
+            }
+        } else if let Some(overlay) = self.overlay.as_mut() {
+            overlay.rename_thumbnail(&old_name, &new_name);
+        }
+        self.cached_runnable_names = None;
+        self.cached_part_assemblies = None;
+        Ok(())
+    }
+
+    fn commit_model_rename(&mut self) {
+        self.rename_focused = false;
+        android_intent::hide_prompt_keyboard(&self.android_app);
+        let raw = self.rename_text.trim().to_string();
+        self.rename_text.clear();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_rename_text(None);
+        }
+        if raw.is_empty() {
+            return;
+        }
+        let trimmed_stem = raw.strip_suffix(".ulam").unwrap_or(&raw);
+        let slug = slug_from_prompt(trimmed_stem);
+        let old_path = self.script_path.clone();
+        let parent = old_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.data_dir.clone());
+        let new_path = parent.join(format!("{slug}.ulam"));
+        if new_path == old_path {
+            return;
+        }
+        if new_path.exists() {
+            self.status = format!("Name already exists: {slug}");
+            return;
+        }
+        match self.rename_model_files(&old_path, &new_path) {
+            Ok(()) => {
+                if self.status.starts_with("Name already exists:") {
+                    self.status.clear();
+                }
+                log::info!(
+                    "Renamed model {} -> {}",
+                    old_path.display(),
+                    new_path.display()
+                );
+            }
+            Err(err) => {
+                log::warn!(
+                    "Failed to rename {} -> {}: {err}",
+                    old_path.display(),
+                    new_path.display()
+                );
+                self.status = format!("Rename failed: {err}");
+            }
+        }
     }
 
     fn open_model_picker(&mut self) {
@@ -2329,16 +2452,16 @@ impl Widget for UllamaWidget {
                         self.last_compile_error = None;
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_loading_model(None);
-                            overlay.set_error_spans(Vec::new());
+                            overlay.set_code_errors(Vec::new());
                         }
                         self.refresh_bug_view_if_open();
                         need_paint = true;
                     }
-                    BackgroundEvent::CompileErrors { path, spans } => {
+                    BackgroundEvent::CompileErrors { path, errors } => {
                         if path == self.script_path
                             && let Some(overlay) = self.overlay.as_mut()
                         {
-                            overlay.set_error_spans(spans);
+                            overlay.set_code_errors(errors);
                             need_paint = true;
                         }
                     }
@@ -2398,34 +2521,7 @@ impl Widget for UllamaWidget {
                             && old_path.exists()
                         {
                             let new_path = unique_model_path(&self.data_dir, &slug);
-                            if std::fs::rename(&old_path, &new_path).is_ok() {
-                                let old_glb = old_path.with_extension("glb");
-                                let new_glb = new_path.with_extension("glb");
-                                if old_glb.exists() {
-                                    let _ = std::fs::rename(&old_glb, &new_glb);
-                                }
-                                let old_sha = old_path.with_extension("glb.sha256");
-                                let new_sha = new_path.with_extension("glb.sha256");
-                                if old_sha.exists() {
-                                    let _ = std::fs::rename(&old_sha, &new_sha);
-                                }
-                                if let Some(history) = self.conversation_histories.remove(&old_path)
-                                {
-                                    self.conversation_histories.insert(new_path.clone(), history);
-                                }
-                                if self.script_path == old_path {
-                                    self.script_path = new_path.clone();
-                                    if let Some(overlay) = self.overlay.as_mut() {
-                                        let active_name = new_path
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_default();
-                                        overlay.set_active_model_highlight(active_name);
-                                    }
-                                }
-                                self.cached_runnable_names = None;
-                                self.cached_part_assemblies = None;
-                            }
+                            let _ = self.rename_model_files(&old_path, &new_path);
                         }
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_busy_model(None);
@@ -2533,13 +2629,25 @@ impl Widget for UllamaWidget {
                         need_paint = true;
                     }
                     BackgroundEvent::PromptText(text) => {
-                        self.prompt = text;
+                        if self.rename_focused {
+                            self.rename_text = text;
+                            if let Some(overlay) = self.overlay.as_mut() {
+                                overlay.set_rename_text(Some(self.rename_text.clone()));
+                            }
+                        } else {
+                            self.prompt = text;
+                        }
                         need_paint = true;
                     }
                     BackgroundEvent::PromptSubmit(text) => {
-                        self.prompt = text;
-                        self.prompt_focused = false;
-                        self.submit_prompt();
+                        if self.rename_focused {
+                            self.rename_text = text;
+                            self.commit_model_rename();
+                        } else {
+                            self.prompt = text;
+                            self.prompt_focused = false;
+                            self.submit_prompt();
+                        }
                         need_paint = true;
                     }
                     BackgroundEvent::SpeechResult(text) => {
@@ -2592,6 +2700,9 @@ impl Widget for UllamaWidget {
                                 overlay.set_log_viewer(false, String::new());
                             }
                             need_paint = true;
+                        } else if self.rename_focused {
+                            self.cancel_model_rename();
+                            need_paint = true;
                         } else if self.prompt_focused {
                             self.prompt_focused = false;
                             android_intent::hide_prompt_keyboard(&self.android_app);
@@ -2631,11 +2742,11 @@ impl Widget for UllamaWidget {
                             .file_name()
                             .map(|value| value.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "model.ulam".to_string());
-                        let error_spans = self
+                        let code_errors = self
                             .overlay
                             .as_ref()
                             .map(|overlay| {
-                                extract_error_spans_for_source(
+                                extract_code_errors_for_source(
                                     overlay.source(),
                                     &active_name,
                                     &err,
@@ -2649,7 +2760,7 @@ impl Widget for UllamaWidget {
                         self.last_llm_status.clear();
                         self.status = format!("ERR: {err}");
                         if let Some(overlay) = self.overlay.as_mut() {
-                            overlay.set_error_spans(error_spans);
+                            overlay.set_code_errors(code_errors);
                             overlay.set_busy_model(None);
                             overlay.set_loading_failed(true);
                         }
@@ -2664,6 +2775,35 @@ impl Widget for UllamaWidget {
         if is_open != self.last_reported_drawer_open {
             self.last_reported_drawer_open = is_open;
             android_intent::set_drawer_open(&self.android_app, is_open);
+        }
+        if let Event::Key(ch) = event
+            && self.rename_focused
+        {
+            match ch {
+                '\n' => {
+                    self.commit_model_rename();
+                    return Ok(true);
+                }
+                '\x08' | '\x7f' => {
+                    self.rename_text.pop();
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_rename_text(Some(self.rename_text.clone()));
+                    }
+                    return Ok(true);
+                }
+                '\x1b' => {
+                    self.cancel_model_rename();
+                    return Ok(true);
+                }
+                ch if !ch.is_control() => {
+                    self.rename_text.push(*ch);
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_rename_text(Some(self.rename_text.clone()));
+                    }
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            }
         }
         if let Event::Key(ch) = event
             && self.prompt_focused
@@ -2859,7 +2999,7 @@ impl Widget for UllamaWidget {
                     }
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_active_model_highlight(resolved_name.clone());
-                        overlay.set_error_spans(Vec::new());
+                        overlay.set_code_errors(Vec::new());
                         overlay.set_model_picker(false, Vec::new(), String::new());
                         overlay.set_loading_model(Some(resolved_name.clone()));
                         overlay.set_submit_state(SubmitButtonState::Idle);
@@ -3086,8 +3226,36 @@ impl Widget for UllamaWidget {
                 self.last_anim_time = Some(Instant::now());
                 return Ok(true);
             }
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_model_name_hit(size, self.open_progress, position.x, position.y)
+            {
+                if self.prompt_focused {
+                    self.prompt_focused = false;
+                }
+                if !self.rename_focused {
+                    let stem = self
+                        .script_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.rename_text = stem;
+                    self.rename_focused = true;
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_rename_text(Some(self.rename_text.clone()));
+                    }
+                    android_intent::show_prompt_keyboard(&self.android_app, &self.rename_text);
+                }
+                return Ok(true);
+            }
+
             if is_open {
                 if *state != 0 {
+                    if self.rename_focused {
+                        self.cancel_model_rename();
+                        need_paint = true;
+                    }
                     if self.prompt_focused {
                         self.prompt_focused = false;
                         android_intent::hide_prompt_keyboard(&self.android_app);
@@ -3097,8 +3265,15 @@ impl Widget for UllamaWidget {
                     self.last_touch_y = position.y;
                     self.code_swipe_start = Some(*position);
                 } else {
+                    if let Some(start) = self.code_swipe_start.take()
+                        && (position.x - start.x).abs() <= 24
+                        && (position.y - start.y).abs() <= 24
+                        && let Some(overlay) = self.overlay.as_mut()
+                        && overlay.handle_code_tap(size, self.open_progress, position.x, position.y)
+                    {
+                        need_paint = true;
+                    }
                     self.dragging_code = false;
-                    self.code_swipe_start = None;
                 }
                 return Ok(need_paint);
             }
@@ -3445,6 +3620,8 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 conversation_histories: std::collections::HashMap::new(),
                 prompt: String::new(),
                 prompt_focused: false,
+                rename_focused: false,
+                rename_text: String::new(),
                 ime_height_px: 0,
                 llm_busy: false,
                 llm_wait_start: None,

@@ -243,6 +243,78 @@ pub fn measure_duration<T>(action: impl FnOnce() -> T) -> (T, u64) {
 
 /// Formats `harness_replay.jsonl` into a concise, human-readable latency and replay view,
 /// grouping entries newest-turn-first so the latest run appears at the top of the overlay.
+/// Filters replay log JSONL entries to errors relevant to `model_stem`, newest first.
+pub fn format_model_errors_for_viewer(jsonl: &str, model_stem: &str, max_entries: usize) -> String {
+    let suffix = format!("-{model_stem}");
+    let mut entries: Vec<serde_json::Value> = jsonl
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            }
+        })
+        .filter(|entry| {
+            let turn_id = entry
+                .get("turn_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if !turn_id.ends_with(&suffix) {
+                return false;
+            }
+            let has_error_text = entry
+                .get("error")
+                .and_then(|value| value.as_str())
+                .is_some_and(|err| !err.trim().is_empty());
+            let failed_flag = entry
+                .get("ok")
+                .and_then(|value| value.as_bool())
+                .is_some_and(|ok| !ok)
+                || entry
+                    .get("compile_ok")
+                    .and_then(|value| value.as_bool())
+                    .is_some_and(|ok| !ok);
+            has_error_text || failed_flag
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return String::new();
+    }
+    if entries.len() > max_entries {
+        let keep_from = entries.len() - max_entries;
+        entries.drain(0..keep_from);
+    }
+
+    let mut lines = Vec::new();
+    let mut last_turn_id = String::new();
+    for entry in entries.into_iter().rev() {
+        let turn_id = entry
+            .get("turn_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown");
+        if turn_id != last_turn_id {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("=== TURN {turn_id} ==="));
+            last_turn_id = turn_id.to_string();
+        }
+        let event = entry
+            .get("event")
+            .and_then(|value| value.as_str())
+            .unwrap_or("event");
+        let err = entry
+            .get("error")
+            .and_then(|value| value.as_str())
+            .unwrap_or("failed");
+        lines.push(format!("[{event}] {err}"));
+    }
+    lines.join("\n")
+}
+
 pub fn format_replay_log_for_viewer(jsonl: &str, max_entries: usize) -> String {
     let mut entries: Vec<serde_json::Value> = jsonl
         .lines()

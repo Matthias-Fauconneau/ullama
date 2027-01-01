@@ -198,6 +198,12 @@ fn premultiply_sprite(img: &mut Image<Box<[rgba8]>>) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeError {
+    pub span: std::ops::Range<usize>,
+    pub message: String,
+}
+
 pub struct CodeOverlay {
     source: String,
     style: Vec<Attribute<Style>>,
@@ -207,8 +213,14 @@ pub struct CodeOverlay {
     wrapped_line_count: i32,
     cached_wrap_width_px: i32,
     cached_wrap_scale_num: u32,
-    error_spans: Vec<std::ops::Range<usize>>,
-    cached_squiggles: Vec<(i32, i32, i32)>, // (wrapped_line, x0_px, x1_px) relative to text_left
+    code_errors: Vec<CodeError>,
+    cached_squiggles: Vec<(i32, i32, i32, usize)>, // (wrapped_line, x0_px, x1_px, error_index) relative to text_left
+    selected_error_index: Option<usize>,
+    selected_error_popup_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
+    cached_code_top: i32,
+    cached_text_left: i32,
+    model_name_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
+    rename_text: Option<String>,
     cached_size: size,
     cached_scroll_y: i32,
     cached_status: String,
@@ -296,8 +308,14 @@ impl CodeOverlay {
             wrapped_line_count: line_count,
             cached_wrap_width_px: 0,
             cached_wrap_scale_num: 0,
-            error_spans: Vec::new(),
+            code_errors: Vec::new(),
             cached_squiggles: Vec::new(),
+            selected_error_index: None,
+            selected_error_popup_rect: [0, 0, 0, 0],
+            cached_code_top: 0,
+            cached_text_left: 0,
+            model_name_rect: [0, 0, 0, 0],
+            rename_text: None,
             cached_size: xy { x: 0, y: 0 },
             cached_scroll_y: 0,
             cached_status: String::new(),
@@ -384,16 +402,139 @@ impl CodeOverlay {
         self.cached_wrap_width_px = 0;
         self.cached_wrap_scale_num = 0;
         self.cached_squiggles.clear();
+        self.selected_error_index = None;
+        self.selected_error_popup_rect = [0, 0, 0, 0];
         self.dirty = true;
     }
 
-    pub fn set_error_spans(&mut self, spans: Vec<std::ops::Range<usize>>) {
-        if self.error_spans != spans {
-            self.error_spans = spans;
+    pub fn set_code_errors(&mut self, errors: Vec<CodeError>) {
+        if self.code_errors != errors {
+            self.code_errors = errors;
+            self.selected_error_index = None;
+            self.selected_error_popup_rect = [0, 0, 0, 0];
             self.cached_wrap_width_px = 0;
             self.cached_squiggles.clear();
             self.dirty = true;
         }
+    }
+
+    pub fn set_rename_text(&mut self, text: Option<String>) {
+        if self.rename_text != text {
+            self.rename_text = text;
+            self.dirty = true;
+        }
+    }
+
+    pub fn is_model_name_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
+        if open_progress <= 0.5
+            || self.model_picker_open
+            || self.log_viewer_open
+            || self.model_name_rect[2] <= self.model_name_rect[0]
+        {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let pad = 12;
+        local_x >= self.model_name_rect[0] - pad
+            && local_x <= self.model_name_rect[2] + pad
+            && y >= self.model_name_rect[1] - pad
+            && y <= self.model_name_rect[3] + pad
+    }
+
+    pub fn rename_thumbnail(&mut self, old_name: &str, new_name: &str) {
+        if let Some(thumb) = self.model_thumbnails.remove(old_name) {
+            self.model_thumbnails.insert(new_name.to_string(), thumb);
+        }
+        if let Some(slot) = self.thumbnail_slots.remove(old_name) {
+            self.thumbnail_slots.insert(new_name.to_string(), slot);
+        }
+        if self.dirty_thumbnails.remove(old_name) {
+            self.dirty_thumbnails.insert(new_name.to_string());
+        }
+        if self.compiling_thumbnails.remove(old_name) {
+            self.compiling_thumbnails.insert(new_name.to_string());
+        }
+        if self.failed_thumbnails.remove(old_name) {
+            self.failed_thumbnails.insert(new_name.to_string());
+        }
+        if let Some(reason) = self.failed_thumbnail_reasons.remove(old_name) {
+            self.failed_thumbnail_reasons
+                .insert(new_name.to_string(), reason);
+        }
+        self.dirty = true;
+    }
+
+    pub fn handle_code_tap(
+        &mut self,
+        view_size: size,
+        open_progress: f32,
+        x: i32,
+        y: i32,
+    ) -> bool {
+        if open_progress <= 0.5
+            || self.model_picker_open
+            || self.log_viewer_open
+            || self.cached_code_top <= 0
+        {
+            return false;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        if self.selected_error_index.is_some()
+            && self.selected_error_popup_rect[2] > self.selected_error_popup_rect[0]
+        {
+            let [px0, py0, px1, py1] = self.selected_error_popup_rect;
+            if local_x >= px0 && local_x <= px1 && y >= py0 && y <= py1 {
+                self.selected_error_index = None;
+                self.selected_error_popup_rect = [0, 0, 0, 0];
+                self.dirty = true;
+                return true;
+            }
+        }
+        if local_x < self.handle_width || y < self.cached_code_top {
+            if self.selected_error_index.is_some() {
+                self.selected_error_index = None;
+                self.selected_error_popup_rect = [0, 0, 0, 0];
+                self.dirty = true;
+                return true;
+            }
+            return false;
+        }
+        let mut best_hit: Option<(i32, usize)> = None;
+        for &(line_idx, sx0, sx1, err_idx) in &self.cached_squiggles {
+            let line_y0 = self.cached_code_top - self.cached_scroll_y + line_idx * self.line_height_px;
+            let line_y1 = line_y0 + self.line_height_px;
+            if y < line_y0 - 6 || y > line_y1 + 6 {
+                continue;
+            }
+            let abs_x0 = self.cached_text_left + sx0;
+            let abs_x1 = self.cached_text_left + sx1;
+            let horiz_dist = if local_x < abs_x0 {
+                abs_x0 - local_x
+            } else if local_x > abs_x1 {
+                local_x - abs_x1
+            } else {
+                0
+            };
+            if best_hit.is_none_or(|(best_dist, _)| horiz_dist < best_dist) {
+                best_hit = Some((horiz_dist, err_idx));
+            }
+        }
+        if let Some((_, err_idx)) = best_hit {
+            if self.selected_error_index == Some(err_idx) {
+                self.selected_error_index = None;
+            } else {
+                self.selected_error_index = Some(err_idx);
+            }
+            self.dirty = true;
+            return true;
+        }
+        if self.selected_error_index.is_some() {
+            self.selected_error_index = None;
+            self.selected_error_popup_rect = [0, 0, 0, 0];
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     pub fn source(&self) -> &str {
@@ -1513,7 +1654,10 @@ impl CodeOverlay {
         }
 
         let expanded_content_top = top_inset;
+        let mut code_view_top: i32 = 0;
         self.status_rect = [0, 0, 0, 0];
+        self.selected_error_popup_rect = [0, 0, 0, 0];
+        self.model_name_rect = [0, 0, 0, 0];
         if expanded_prompt {
             // Full-screen clean dark backdrop replacing the code panel, handle tab, and "+" button.
             // The 3D viewer remains slightly visible underneath.
@@ -2408,6 +2552,7 @@ impl CodeOverlay {
                 let header_y0 = top_inset + button_size + 12;
                 let header_h = (line_height_px + 20).clamp(48, 84);
                 let code_top = header_y0 + header_h + 12;
+                code_view_top = code_top;
 
                 let available_width = (view_size.x as i32 - text_left - 24).max(160);
                 if self.cached_wrap_width_px != available_width
@@ -2420,7 +2565,7 @@ impl CodeOverlay {
                         wrap_source_with_styles_px(
                             &self.source,
                             &self.style,
-                            &self.error_spans,
+                            &self.code_errors,
                             |ch| {
                                 face.glyph_index(ch)
                                     .and_then(|gid| face.glyph_hor_advance(gid))
@@ -2435,6 +2580,35 @@ impl CodeOverlay {
                     self.cached_squiggles = squiggles;
                     self.cached_wrap_width_px = available_width;
                     self.cached_wrap_scale_num = scale.num;
+                }
+
+                // Highlight the currently selected error line softly behind the code text.
+                if let Some(selected_idx) = self.selected_error_index {
+                    let highlight_color = rgba8 {
+                        r: 255,
+                        g: 82,
+                        b: 82,
+                        a: 48,
+                    };
+                    for &(line_idx, _sx0, _sx1, err_idx) in &self.cached_squiggles {
+                        if err_idx != selected_idx {
+                            continue;
+                        }
+                        let ly0 = code_top - scroll_y + line_idx * line_height_px;
+                        let ly1 = ly0 + line_height_px;
+                        if ly1 < code_top - 4 || ly0 > view_size.y as i32 + 4 {
+                            continue;
+                        }
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            (text_left - 6).max(handle_w + 2),
+                            ly0.max(code_top - 4),
+                            view_size.x as i32 - 16,
+                            ly1,
+                            6,
+                            highlight_color,
+                        );
+                    }
                 }
 
                 img.commands.push(OverlayCommand::Text(QueuedText {
@@ -2458,7 +2632,7 @@ impl CodeOverlay {
                     b: 82,
                     a: 255,
                 };
-                for &(line_idx, sx0, sx1) in &self.cached_squiggles {
+                for &(line_idx, sx0, sx1, _err_idx) in &self.cached_squiggles {
                     let y_base = code_top - scroll_y + (line_idx + 1) * line_height_px - 3;
                     if y_base < code_top - 8 || y_base > view_size.y as i32 + 8 {
                         continue;
@@ -2482,17 +2656,54 @@ impl CodeOverlay {
                         a: 240,
                     },
                 );
-                if !self.active_model_name.is_empty() {
-                    let label = self
-                        .active_model_name
-                        .strip_suffix(".ulam")
-                        .unwrap_or(&self.active_model_name);
+                if !self.active_model_name.is_empty() || self.rename_text.is_some() {
+                    let is_renaming = self.rename_text.is_some();
+                    let label = if let Some(editing) = &self.rename_text {
+                        format!("{editing}|")
+                    } else {
+                        self.active_model_name
+                            .strip_suffix(".ulam")
+                            .unwrap_or(&self.active_model_name)
+                            .to_string()
+                    };
+                    let icon_space = if is_renaming { 0 } else { (header_h * 3) / 5 };
                     let pill_x0 = text_left;
-                    let pill_w = ((label.chars().count() as i32 * approx_char_w) + 36)
+                    let pill_w = ((label.chars().count() as i32 * approx_char_w) + 36 + icon_space)
                         .clamp(120, (view_size.x as i32 - text_left - 36).max(120));
                     let pill_x1 = pill_x0 + pill_w;
                     let pill_y0 = header_y0;
                     let pill_y1 = pill_y0 + header_h;
+                    let pill_bg = if is_renaming {
+                        rgba8 {
+                            r: 44,
+                            g: 74,
+                            b: 112,
+                            a: 250,
+                        }
+                    } else {
+                        rgba8 {
+                            r: 40,
+                            g: 52,
+                            b: 70,
+                            a: 245,
+                        }
+                    };
+                    if is_renaming {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            pill_x0 - 3,
+                            pill_y0 - 3,
+                            pill_x1 + 3,
+                            pill_y1 + 3,
+                            header_h / 2 + 3,
+                            rgba8 {
+                                r: 96,
+                                g: 168,
+                                b: 255,
+                                a: 255,
+                            },
+                        );
+                    }
                     fill_rounded_rect(
                         &mut img.as_mut(),
                         pill_x0,
@@ -2500,26 +2711,31 @@ impl CodeOverlay {
                         pill_x1,
                         pill_y1,
                         header_h / 2,
-                        rgba8 {
-                            r: 40,
-                            g: 52,
-                            b: 70,
-                            a: 245,
-                        },
+                        pill_bg,
                     );
+                    let text_color = if is_renaming {
+                        rgb {
+                            r: srgb_to_linear(255),
+                            g: srgb_to_linear(255),
+                            b: srgb_to_linear(255),
+                        }
+                    } else {
+                        rgb {
+                            r: srgb_to_linear(220),
+                            g: srgb_to_linear(235),
+                            b: srgb_to_linear(255),
+                        }
+                    };
                     let title_style = vec![Attribute {
                         range: 0..label.len(),
                         attribute: Style {
-                            color: rgb {
-                                r: srgb_to_linear(220),
-                                g: srgb_to_linear(235),
-                                b: srgb_to_linear(255),
-                            },
+                            color: text_color,
                             style: FontStyle::Normal,
                         },
                     }];
+                    let text_clip_x1 = (pill_x1 - icon_space - 6).max(pill_x0 + 24);
                     img.commands.push(OverlayCommand::Text(QueuedText {
-                        text: label.to_string(),
+                        text: label,
                         style: title_style,
                         color: text::default_color(),
                         scale,
@@ -2527,8 +2743,31 @@ impl CodeOverlay {
                             (pill_x0 + 18) as f32,
                             (pill_y0 + (header_h - line_height_px) / 2) as f32,
                         ],
-                        clip_rect: [pill_x0 as f32, pill_y0 as f32, pill_x1 as f32, pill_y1 as f32],
+                        clip_rect: [
+                            pill_x0 as f32,
+                            pill_y0 as f32,
+                            text_clip_x1 as f32,
+                            pill_y1 as f32,
+                        ],
                     }));
+                    if !is_renaming {
+                        let icon_cx = pill_x1 - (header_h / 2) - 4;
+                        let icon_cy = (pill_y0 + pill_y1) / 2;
+                        let icon_r = (header_h / 5).max(8);
+                        draw_pencil_icon(
+                            &mut img.as_mut(),
+                            icon_cx,
+                            icon_cy,
+                            icon_r,
+                            rgba8 {
+                                r: 165,
+                                g: 190,
+                                b: 222,
+                                a: 235,
+                            },
+                        );
+                    }
+                    self.model_name_rect = [pill_x0, pill_y0, pill_x1, pill_y1];
                 }
             }
         }
@@ -2855,6 +3094,109 @@ impl CodeOverlay {
             code_item.clip_rect[3] = code_clip_bottom.max(code_item.clip_rect[1]);
         }
 
+        // Draw inline error tooltip card for the tapped squiggled line.
+        if code_view_top > 0
+            && let Some(selected_idx) = self.selected_error_index
+            && let Some(code_error) = self.code_errors.get(selected_idx)
+            && let Some(&(line_idx, _, _, _)) = self
+                .cached_squiggles
+                .iter()
+                .find(|&&(_, _, _, err_idx)| err_idx == selected_idx)
+        {
+            let pad_x = 20i32;
+            let pad_y = 14i32;
+            let accent_w = 6i32;
+            let px0 = text_left.max(handle_w + 12);
+            let px1 = (view_size.x as i32 - 20).max(px0 + 160);
+            let inner_w = (px1 - px0 - pad_x * 2 - accent_w).max(100);
+            let max_chars = (inner_w / approx_char_w.max(1)).max(12) as usize;
+            let mut msg_lines = wrap_text_lines(&code_error.message, max_chars);
+            if msg_lines.is_empty() {
+                msg_lines.push("Error".to_string());
+            }
+            if msg_lines.len() > 6 {
+                msg_lines.truncate(6);
+                if let Some(last) = msg_lines.last_mut() {
+                    last.push_str("...");
+                }
+            }
+            let popup_h = msg_lines.len() as i32 * line_height_px + pad_y * 2;
+            let anchor_y0 = code_view_top - scroll_y + line_idx * line_height_px;
+            let anchor_y1 = anchor_y0 + line_height_px;
+            let bottom_limit = (code_clip_bottom as i32 - 4).max(code_view_top + popup_h + 8);
+            let preferred_below = anchor_y1 + 8;
+            let py0 = if preferred_below + popup_h <= bottom_limit {
+                preferred_below
+            } else {
+                (anchor_y0 - popup_h - 8).max(code_view_top + 4)
+            };
+            let py1 = (py0 + popup_h).min(bottom_limit);
+            let popup_text = msg_lines.join("\n");
+
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                px0,
+                py0 + 6,
+                px1,
+                py1 + 6,
+                16,
+                rgba8 {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 135,
+                },
+            );
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                px0,
+                py0,
+                px1,
+                py1,
+                16,
+                rgba8 {
+                    r: 58,
+                    g: 24,
+                    b: 28,
+                    a: 248,
+                },
+            );
+            fill_rounded_rect(
+                &mut img.as_mut(),
+                px0,
+                py0,
+                px0 + accent_w + 4,
+                py1,
+                6,
+                rgba8 {
+                    r: 255,
+                    g: 82,
+                    b: 82,
+                    a: 255,
+                },
+            );
+            img.commands.push(OverlayCommand::Text(QueuedText {
+                text: popup_text,
+                style: Vec::new(),
+                color: rgb {
+                    r: srgb_to_linear(255),
+                    g: srgb_to_linear(236),
+                    b: srgb_to_linear(236),
+                },
+                scale,
+                offset_px: [(px0 + accent_w + pad_x) as f32, (py0 + pad_y) as f32],
+                clip_rect: [
+                    (px0 + accent_w + 4) as f32,
+                    (py0 + 4) as f32,
+                    (px1 - 6) as f32,
+                    (py1 - 4) as f32,
+                ],
+            }));
+            self.selected_error_popup_rect = [px0, py0, px1, py1];
+        }
+
+        self.cached_code_top = code_view_top;
+        self.cached_text_left = text_left;
         self.cached_size = view_size;
         self.cached_scroll_y = scroll_y;
         self.cached_status = status.to_string();
@@ -4162,6 +4504,23 @@ fn draw_mic_button(
     );
 }
 
+fn draw_pencil_icon(target: &mut OverlaySurface, cx: i32, cy: i32, r: i32, color: rgba8) {
+    let r = r.max(6);
+    let tx = cx - r;
+    let ty = cy + r;
+    let ex = cx + r;
+    let ey = cy - r;
+    let stroke = (r as f32 * 0.24).max(2.0);
+    // Pencil body (diagonal shaft)
+    draw_line(target, tx + r / 3, ty - r / 3, ex, ey, stroke * 1.4, color);
+    // Sharp tip
+    draw_line(target, tx, ty, tx + r / 3, ty - r / 3, stroke, color);
+    // Eraser cap accent
+    let ox = ex - r / 3;
+    let oy = ey + r / 3;
+    draw_line(target, ox - r / 4, oy - r / 4, ox + r / 4, oy + r / 4, stroke * 0.9, color);
+}
+
 fn draw_squiggle(target: &mut OverlaySurface, x0: i32, x1: i32, y_base: i32, color: rgba8) {
     let wave_step = 6i32;
     let mut x = x0;
@@ -4179,10 +4538,10 @@ fn draw_squiggle(target: &mut OverlaySurface, x0: i32, x1: i32, y_base: i32, col
 fn wrap_source_with_styles_px(
     source: &str,
     styles: &[Attribute<Style>],
-    error_spans: &[std::ops::Range<usize>],
+    code_errors: &[CodeError],
     char_w: impl Fn(char) -> f32,
     max_width_px: f32,
-) -> (String, Vec<Attribute<Style>>, i32, Vec<(i32, i32, i32)>) {
+) -> (String, Vec<Attribute<Style>>, i32, Vec<(i32, i32, i32, usize)>) {
     let max_width_px = max_width_px.max(120.0);
     let is_break_after = |ch: char| -> bool {
         matches!(
@@ -4252,7 +4611,8 @@ fn wrap_source_with_styles_px(
 
     // Compute exact pixel ranges for error squiggles on each wrapped line.
     let mut squiggles = Vec::new();
-    for err_span in error_spans {
+    for (err_idx, code_error) in code_errors.iter().enumerate() {
+        let err_span = &code_error.span;
         let s = byte_map[err_span.start.min(source.len())];
         let e = byte_map[err_span.end.min(source.len())].max((s + 1).min(wrapped.len()));
         let mut line_idx: i32 = 0;
@@ -4264,13 +4624,13 @@ fn wrap_source_with_styles_px(
             }
             if idx >= e {
                 if let Some((l, sx0)) = cur_start.take() {
-                    squiggles.push((l, sx0, x.round() as i32));
+                    squiggles.push((l, sx0, x.round() as i32, err_idx));
                 }
                 break;
             }
             if ch == '\n' {
                 if let Some((l, sx0)) = cur_start.take() {
-                    squiggles.push((l, sx0, x.round() as i32));
+                    squiggles.push((l, sx0, x.round() as i32, err_idx));
                     cur_start = Some((line_idx + 1, 0));
                 }
                 line_idx += 1;
@@ -4280,7 +4640,7 @@ fn wrap_source_with_styles_px(
             }
         }
         if let Some((l, sx0)) = cur_start {
-            squiggles.push((l, sx0, x.round() as i32));
+            squiggles.push((l, sx0, x.round() as i32, err_idx));
         }
     }
 

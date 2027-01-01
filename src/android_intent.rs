@@ -283,6 +283,22 @@ pub fn hide_prompt_keyboard(app: &AndroidApp) {
     });
 }
 
+pub fn set_drawer_open(app: &AndroidApp, open: bool) {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let _ = env.call_method(
+            &activity,
+            jni_str!("setDrawerOpen"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(open)],
+        );
+        let _ = activity.into_raw();
+        Ok(())
+    });
+}
+
 pub fn start_speech_recognition(
     app: &AndroidApp,
     prompt: &str,

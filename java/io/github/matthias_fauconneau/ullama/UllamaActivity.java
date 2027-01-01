@@ -29,7 +29,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 
 public class UllamaActivity extends NativeActivity
-    implements TextWatcher, TextView.OnEditorActionListener, View.OnApplyWindowInsetsListener, Runnable {
+    implements TextWatcher,
+        TextView.OnEditorActionListener,
+        View.OnApplyWindowInsetsListener,
+        View.OnLayoutChangeListener,
+        Runnable {
     public static final int SPEECH_REQUEST_CODE = 1001;
     public static final int CAMERA_REQUEST_CODE = 1002;
     public static final String ACTION_SPEECH_RESULT =
@@ -38,6 +42,14 @@ public class UllamaActivity extends NativeActivity
     private EditText hiddenInput;
     private boolean updatingText = false;
     private String pendingSpeechLanguage = "";
+    private int systemGestureLeftPx = 0;
+    private int systemGestureRightPx = 0;
+    private int lastExclusionWidth = 0;
+    private int lastExclusionHeight = 0;
+    private int lastExclusionLeft = 0;
+    private int lastExclusionRight = 0;
+    private boolean drawerOpen = true;
+    private boolean lastExclusionDrawerOpen = true;
     private final ArrayDeque<Integer> pendingActions = new ArrayDeque<Integer>();
     private final ArrayDeque<String> pendingTexts = new ArrayDeque<String>();
 
@@ -77,7 +89,10 @@ public class UllamaActivity extends NativeActivity
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(1, 1);
         addContentView(hiddenInput, params);
         if (getWindow() != null && getWindow().getDecorView() != null) {
-            getWindow().getDecorView().setOnApplyWindowInsetsListener(this);
+            View decorView = getWindow().getDecorView();
+            decorView.setOnApplyWindowInsetsListener(this);
+            decorView.addOnLayoutChangeListener(this);
+            updateSystemGestureExclusion(decorView);
         }
         if (getResources() != null && getResources().getConfiguration() != null) {
             nativeOnFontScaleChanged(getResources().getConfiguration().fontScale);
@@ -97,19 +112,87 @@ public class UllamaActivity extends NativeActivity
         if (Build.VERSION.SDK_INT >= 30) {
             int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
             nativeOnImeHeightChanged(imeBottom);
+            android.graphics.Insets gestureInsets =
+                insets.getInsets(WindowInsets.Type.systemGestures());
+            systemGestureLeftPx = gestureInsets.left;
+            systemGestureRightPx = gestureInsets.right;
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            android.graphics.Insets gestureInsets = insets.getSystemGestureInsets();
+            systemGestureLeftPx = gestureInsets.left;
+            systemGestureRightPx = gestureInsets.right;
         }
-        if (Build.VERSION.SDK_INT >= 29 && view.getWidth() > 0 && view.getHeight() > 0) {
-            int w = view.getWidth();
-            int h = view.getHeight();
-            int edge = Math.max(64, w / 16);
-            int halfBand = Math.min(h / 6, (int) (100 * getResources().getDisplayMetrics().density));
-            int cy = h / 2;
-            java.util.List<android.graphics.Rect> rects = new java.util.ArrayList<android.graphics.Rect>();
-            rects.add(new android.graphics.Rect(0, cy - halfBand, edge, cy + halfBand));
-            rects.add(new android.graphics.Rect(w - edge, cy - halfBand, w, cy + halfBand));
-            view.setSystemGestureExclusionRects(rects);
-        }
+        updateSystemGestureExclusion(view);
         return view.onApplyWindowInsets(insets);
+    }
+
+    @Override
+    public void onLayoutChange(
+        View view,
+        int left,
+        int top,
+        int right,
+        int bottom,
+        int oldLeft,
+        int oldTop,
+        int oldRight,
+        int oldBottom
+    ) {
+        updateSystemGestureExclusion(view);
+    }
+
+    private void updateSystemGestureExclusion(View view) {
+        if (Build.VERSION.SDK_INT < 29 || view == null) {
+            return;
+        }
+        int width = view.getWidth();
+        int height = view.getHeight();
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        int minEdge = Math.max(Math.max(64, width / 12), (int) (48 * density));
+        int extraPadding = (int) (16 * density);
+        int maxEdge = width / 4;
+        int leftEdge = Math.min(maxEdge, Math.max(minEdge, systemGestureLeftPx + extraPadding));
+        int rightEdge = Math.min(maxEdge, Math.max(minEdge, systemGestureRightPx + extraPadding));
+        if (width == lastExclusionWidth
+            && height == lastExclusionHeight
+            && leftEdge == lastExclusionLeft
+            && rightEdge == lastExclusionRight
+            && drawerOpen == lastExclusionDrawerOpen) {
+            return;
+        }
+        lastExclusionWidth = width;
+        lastExclusionHeight = height;
+        lastExclusionLeft = leftEdge;
+        lastExclusionRight = rightEdge;
+        lastExclusionDrawerOpen = drawerOpen;
+
+        // Only exclude the single edge where the drawer handle tab currently lives,
+        // so Android's Back gesture always works on the opposite edge and above/below the tab.
+        int tabHalf = Math.min(Math.max(100, height / 8), 210);
+        int maxHalfBand = (int) (100 * density);
+        int halfBand = Math.min(maxHalfBand, tabHalf + (int) (12 * density));
+        int centerY = height / 2;
+        java.util.List<android.graphics.Rect> rects = new java.util.ArrayList<android.graphics.Rect>();
+        if (drawerOpen) {
+            rects.add(new android.graphics.Rect(0, centerY - halfBand, leftEdge, centerY + halfBand));
+        } else {
+            rects.add(
+                new android.graphics.Rect(
+                    width - rightEdge, centerY - halfBand, width, centerY + halfBand
+                )
+            );
+        }
+        view.setSystemGestureExclusionRects(rects);
+        Log.i(
+            "ullama",
+            "setSystemGestureExclusionRects drawerOpen=" + drawerOpen
+                + " w=" + width
+                + " h=" + height
+                + " edge=" + (drawerOpen ? ("left:" + leftEdge) : ("right:" + rightEdge))
+                + " y=[" + (centerY - halfBand) + "," + (centerY + halfBand) + "]"
+        );
     }
 
     @Override
@@ -162,6 +245,13 @@ public class UllamaActivity extends NativeActivity
             }
             action = pendingActions.removeFirst();
             text = pendingTexts.removeFirst();
+        }
+        if (action == 4 || action == 5) {
+            drawerOpen = (action == 4);
+            if (getWindow() != null && getWindow().getDecorView() != null) {
+                updateSystemGestureExclusion(getWindow().getDecorView());
+            }
+            return;
         }
         if (action == 3) {
             try {
@@ -246,6 +336,10 @@ public class UllamaActivity extends NativeActivity
         enqueueAction(3, "");
     }
 
+    public void setDrawerOpen(boolean open) {
+        enqueueAction(open ? 4 : 5, "");
+    }
+
     @Override
     public void onBackPressed() {
         Log.i("ullama", "onBackPressed invoked");
@@ -258,6 +352,9 @@ public class UllamaActivity extends NativeActivity
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            if (getWindow() != null && getWindow().getDecorView() != null) {
+                updateSystemGestureExclusion(getWindow().getDecorView());
+            }
             String text = readClipboardText();
             if (text != null && !text.isEmpty()) {
                 nativeOnClipboardText(text);

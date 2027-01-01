@@ -25,9 +25,10 @@ export ANDROID_NDK_ROOT=/opt/android-sdk/ndk/27.2.12479018
 export RUSTUP_TOOLCHAIN=gentoo
 ```
 
-- Reuse `target/debug` and `target/aarch64-linux-android/debug` whenever possible.
-- Avoid creating extra target directories or running unnecessary `--release` builds unless requested.
+- Always build and reuse `target/release` and `target/aarch64-linux-android/release` via `./scripts/build-release.sh`.
+- Do not create `target/debug` or `target/aarch64-linux-android/debug` (they consume ~26G of disk).
 - System `adb` is at `/usr/bin/adb`; `cargo apk` expects `$ANDROID_HOME/platform-tools/adb` (symlink if missing).
+- Configured `allowRead` paths: `/srv/code/ui`, `/srv/code/iso-hex-renderer`, `/opt/rust-bin-1.101.0`, `/opt/android-sdk` (if a sandboxed shell command still cannot see `/opt/android-sdk`, run the Android build/install step with `BypassSandbox: true`).
 
 ## Build & Run
 
