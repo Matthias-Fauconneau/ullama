@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,9 @@ use crate::openrouter;
 
 const MAX_ERROR_BODY_CHARS: usize = 300;
 const API_KEY_FILENAME: &str = "gemini_key";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
 pub const FALLBACK_MODELS: [&str; 3] = [
@@ -198,6 +202,14 @@ pub fn send_messages(
     api_key: &str,
     messages: &[crate::harness::HarnessMessage],
 ) -> Result<(String, String), String> {
+    send_messages_with_status(api_key, messages, |_| {})
+}
+
+pub fn send_messages_with_status(
+    api_key: &str,
+    messages: &[crate::harness::HarnessMessage],
+    mut on_status: impl FnMut(String),
+) -> Result<(String, String), String> {
     let mut system_text = String::new();
     let mut contents = Vec::new();
 
@@ -257,12 +269,29 @@ pub fn send_messages(
     };
     let base_url = "https://generativelanguage.googleapis.com/v1beta/models";
     let mut last_error = String::new();
-    for model in FALLBACK_MODELS {
+    for (index, model) in FALLBACK_MODELS.iter().enumerate() {
+        on_status(if index == 0 {
+            format!("Asking {model}...")
+        } else {
+            format!("Retrying with {model}...")
+        });
         let endpoint = format!("{base_url}/{model}:generateContent");
+        let started_at = Instant::now();
+        log::info!("Gemini request start model={model} messages={}", payload.contents.len());
         match send_generate_content_raw(&endpoint, api_key, &payload) {
-            Ok(text) => return Ok((text, model.to_string())),
+            Ok(text) => {
+                log::info!(
+                    "Gemini request ok model={model} elapsed_ms={} out_chars={}",
+                    started_at.elapsed().as_millis(),
+                    text.len()
+                );
+                return Ok((text, (*model).to_string()));
+            }
             Err((retryable, err)) => {
-                log::warn!("Gemini model {model} failed (retryable={retryable}): {err}");
+                log::warn!(
+                    "Gemini model {model} failed elapsed_ms={} (retryable={retryable}): {err}",
+                    started_at.elapsed().as_millis()
+                );
                 last_error = err;
                 if !retryable {
                     return Err(last_error);
@@ -288,7 +317,13 @@ fn send_generate_content_raw(
     api_key: &str,
     payload: &GenerateContentRequest,
 ) -> Result<String, (bool, String)> {
-    let response = match ureq::post(endpoint)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(READ_TIMEOUT)
+        .timeout_write(WRITE_TIMEOUT)
+        .build();
+    let response = match agent
+        .post(endpoint)
         .set("x-goog-api-key", api_key)
         .set("Content-Type", "application/json")
         .send_json(payload)
@@ -303,7 +338,7 @@ fn send_generate_content_raw(
                 format!("Gemini request failed: HTTP {status}: {summary}")
             };
             log::error!("{message}");
-            let retryable = matches!(status, 404 | 429 | 500 | 503);
+            let retryable = matches!(status, 404 | 408 | 429 | 500 | 502 | 503 | 504);
             return Err((retryable, message));
         }
         Err(ureq::Error::Transport(transport)) => {
@@ -312,7 +347,8 @@ fn send_generate_content_raw(
                 transport.kind()
             );
             log::error!("{message}");
-            return Err((false, message));
+            // Retry next fallback model on timeout / transient transport failure.
+            return Err((true, message));
         }
     };
 

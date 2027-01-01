@@ -387,6 +387,7 @@ struct ChatChoice {
 struct ChatResponse {
     choices: Vec<ChatChoice>,
     model: Option<String>,
+    usage: Option<serde_json::Value>,
 }
 
 const SYSTEM_PROMPT: &str = "You are an expert in the ulam procedural 3D modeling language. \
@@ -401,6 +402,13 @@ pub const RELAY_ENDPOINT: &str =
 pub fn send_messages_via_oracle_relay(
     messages: &[crate::harness::HarnessMessage],
 ) -> Result<(String, String), String> {
+    let (content, model, _usage) = send_messages_via_oracle_relay_with_usage(messages)?;
+    Ok((content, model))
+}
+
+pub fn send_messages_via_oracle_relay_with_usage(
+    messages: &[crate::harness::HarnessMessage],
+) -> Result<(String, String, Option<serde_json::Value>), String> {
     let serialized_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|message| message.to_openai_json())
@@ -408,7 +416,7 @@ pub fn send_messages_via_oracle_relay(
     let payload = serde_json::json!({
         "messages": serialized_messages,
     });
-    send_raw_chat_completion(ORACLE_RELAY_ENDPOINT, None, &payload, "oracle-relay")
+    send_raw_chat_completion_with_usage(ORACLE_RELAY_ENDPOINT, None, &payload, "oracle-relay")
 }
 
 pub fn send_messages_via_cloudflare_relay(
@@ -448,7 +456,24 @@ fn send_raw_chat_completion(
     payload: &serde_json::Value,
     default_model_label: &str,
 ) -> Result<(String, String), String> {
-    let mut request = ureq::post(endpoint)
+    let (content, model, _usage) =
+        send_raw_chat_completion_with_usage(endpoint, api_key, payload, default_model_label)?;
+    Ok((content, model))
+}
+
+fn send_raw_chat_completion_with_usage(
+    endpoint: &str,
+    api_key: Option<&str>,
+    payload: &serde_json::Value,
+    default_model_label: &str,
+) -> Result<(String, String, Option<serde_json::Value>), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(90))
+        .timeout_write(Duration::from_secs(15))
+        .build();
+    let mut request = agent
+        .post(endpoint)
         .set("Content-Type", "application/json")
         .set("HTTP-Referer", "https://github.com/Matthias-Fauconneau/ullama")
         .set("X-Title", "ullama");
@@ -485,6 +510,7 @@ fn send_raw_chat_completion(
     let used_model = response
         .model
         .unwrap_or_else(|| default_model_label.to_string());
+    let usage = response.usage;
     let content = response
         .choices
         .into_iter()
@@ -492,7 +518,7 @@ fn send_raw_chat_completion(
         .ok_or_else(|| format!("{default_model_label} returned no choices"))?
         .message
         .content;
-    Ok((content, used_model))
+    Ok((content, used_model, usage))
 }
 
 pub fn edit_ulam_model(

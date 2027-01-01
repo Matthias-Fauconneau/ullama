@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ulam::highlight::HighlightSpan;
+use viewer::cli::RenderMode;
 use ui::{
     Commands, Context, Image, ImageView, Result as UiResult,
     image::{rgb, rgba8},
@@ -35,6 +37,22 @@ fn spans_to_styles(spans: Vec<HighlightSpan>) -> Vec<Attribute<Style>> {
         .collect()
 }
 
+pub const NEW_MODEL_ITEM: &str = "__new_model__";
+
+pub struct ModelThumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitButtonState {
+    Idle,
+    Uploading,
+    Success,
+    Failed,
+}
+
 pub struct CodeOverlay {
     source: String,
     style: Vec<Attribute<Style>>,
@@ -47,15 +65,52 @@ pub struct CodeOverlay {
     cached_prompt_focused: bool,
     cached_ime_height_px: i32,
     dirty: bool,
+    last_thumb_rebuild: Option<std::time::Instant>,
     cached_image: Option<Image<Box<[rgba8]>>>,
     gpu_pass: Option<OverlayPass>,
+    hud_dirty: bool,
+    cached_hud_overlay_open: bool,
+    hud_image: Option<Image<Box<[rgba8]>>>,
+    hud_pass: Option<OverlayPass>,
     line_height_px: i32,
+    font_scale: f32,
     handle_width: i32,
     prompt_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
     mic_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
     camera_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
-    new_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
-    status_rect: [i32; 4], // [x0, y0, x1, y1] in panel coordinates
+    bug_rect: [i32; 4],       // [x0, y0, x1, y1] in screen coordinates
+    models_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
+    parts_rect: [i32; 4],     // [x0, y0, x1, y1] in screen coordinates
+    view_mode_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    wireframe_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    submit_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
+    submit_state: SubmitButtonState,
+    status_rect: [i32; 4],    // [x0, y0, x1, y1] in panel coordinates
+    render_mode: RenderMode,
+    wireframe: bool,
+    log_viewer_open: bool,
+    log_text: String,
+    log_style: Vec<Attribute<Style>>,
+    log_line_count: i32,
+    log_scroll_y: i32,
+    model_picker_open: bool,
+    model_items: Vec<String>,
+    part_assemblies: HashMap<String, String>,
+    show_parts: bool,
+    active_model_name: String,
+    model_scroll_y: i32,
+    model_grid_rect: [i32; 4], // [x0, y0, x1, y1]
+    model_grid_cols: usize,
+    model_grid_rows: usize,
+    model_thumbnails: HashMap<String, ModelThumbnail>,
+    compiling_thumbnails: HashSet<String>,
+    failed_thumbnails: HashSet<String>,
+    failed_thumbnail_reasons: HashMap<String, String>,
+    assembly_colors: HashMap<String, rgba8>,
+    assembly_roots: HashSet<String>,
+    loading_model_name: Option<String>,
+    loading_progress: f32,
+    loading_failed: bool,
     speech_available: bool,
 }
 
@@ -74,15 +129,52 @@ impl CodeOverlay {
             cached_prompt_focused: false,
             cached_ime_height_px: 0,
             dirty: true,
+            last_thumb_rebuild: None,
             cached_image: None,
             gpu_pass: None,
+            hud_dirty: true,
+            cached_hud_overlay_open: true,
+            hud_image: None,
+            hud_pass: None,
             line_height_px: 28,
+            font_scale: 1.0,
             handle_width: 48,
             prompt_rect: [0, 0, 0, 0],
             mic_rect: [0, 0, 0, 0],
             camera_rect: [0, 0, 0, 0],
-            new_rect: [0, 0, 0, 0],
+            bug_rect: [0, 0, 0, 0],
+            models_rect: [0, 0, 0, 0],
+            parts_rect: [0, 0, 0, 0],
+            view_mode_rect: [0, 0, 0, 0],
+            wireframe_rect: [0, 0, 0, 0],
+            submit_rect: [0, 0, 0, 0],
+            submit_state: SubmitButtonState::Idle,
             status_rect: [0, 0, 0, 0],
+            render_mode: RenderMode::Lit,
+            wireframe: false,
+            log_viewer_open: false,
+            log_text: String::new(),
+            log_style: Vec::new(),
+            log_line_count: 0,
+            log_scroll_y: 0,
+            model_picker_open: false,
+            model_items: Vec::new(),
+            part_assemblies: HashMap::new(),
+            show_parts: false,
+            active_model_name: String::new(),
+            model_scroll_y: 0,
+            model_grid_rect: [0, 0, 0, 0],
+            model_grid_cols: 1,
+            model_grid_rows: 1,
+            model_thumbnails: HashMap::new(),
+            compiling_thumbnails: HashSet::new(),
+            failed_thumbnails: HashSet::new(),
+            failed_thumbnail_reasons: HashMap::new(),
+            assembly_colors: HashMap::new(),
+            assembly_roots: HashSet::new(),
+            loading_model_name: None,
+            loading_progress: 0.0,
+            loading_failed: false,
             speech_available,
         }
     }
@@ -147,16 +239,332 @@ impl CodeOverlay {
             && y <= self.camera_rect[3] + pad
     }
 
-    pub fn is_new_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
-        if self.new_rect[2] <= self.new_rect[0] {
+    pub fn is_bug_hit(&self, x: i32, y: i32) -> bool {
+        if self.bug_rect[2] <= self.bug_rect[0] {
             return false;
         }
-        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
         let pad = 20;
-        local_x >= self.new_rect[0] - pad
-            && local_x <= self.new_rect[2] + pad
-            && y >= self.new_rect[1] - pad
-            && y <= self.new_rect[3] + pad
+        x >= self.bug_rect[0] - pad
+            && x <= self.bug_rect[2] + pad
+            && y >= self.bug_rect[1] - pad
+            && y <= self.bug_rect[3] + pad
+    }
+
+    pub fn is_models_hit(&self, x: i32, y: i32) -> bool {
+        if self.models_rect[2] <= self.models_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.models_rect[0] - pad
+            && x <= self.models_rect[2] + pad
+            && y >= self.models_rect[1] - pad
+            && y <= self.models_rect[3] + pad
+    }
+
+    pub fn is_parts_hit(&self, x: i32, y: i32) -> bool {
+        if self.parts_rect[2] <= self.parts_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.parts_rect[0] - pad
+            && x <= self.parts_rect[2] + pad
+            && y >= self.parts_rect[1] - pad
+            && y <= self.parts_rect[3] + pad
+    }
+
+    pub fn is_view_mode_hit(&self, x: i32, y: i32) -> bool {
+        if self.view_mode_rect[2] <= self.view_mode_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.view_mode_rect[0] - pad
+            && x <= self.view_mode_rect[2] + pad
+            && y >= self.view_mode_rect[1] - pad
+            && y <= self.view_mode_rect[3] + pad
+    }
+
+    pub fn is_wireframe_hit(&self, x: i32, y: i32) -> bool {
+        if self.wireframe_rect[2] <= self.wireframe_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.wireframe_rect[0] - pad
+            && x <= self.wireframe_rect[2] + pad
+            && y >= self.wireframe_rect[1] - pad
+            && y <= self.wireframe_rect[3] + pad
+    }
+
+    pub fn is_submit_hit(&self, x: i32, y: i32) -> bool {
+        if self.submit_rect[2] <= self.submit_rect[0] {
+            return false;
+        }
+        let pad = 20;
+        x >= self.submit_rect[0] - pad
+            && x <= self.submit_rect[2] + pad
+            && y >= self.submit_rect[1] - pad
+            && y <= self.submit_rect[3] + pad
+    }
+
+    pub fn set_submit_state(&mut self, state: SubmitButtonState) {
+        if self.submit_state != state {
+            self.submit_state = state;
+            self.hud_dirty = true;
+        }
+    }
+
+    pub fn submit_state(&self) -> SubmitButtonState {
+        self.submit_state
+    }
+
+    pub fn set_view_mode(&mut self, render_mode: RenderMode, wireframe: bool) {
+        if self.render_mode != render_mode || self.wireframe != wireframe {
+            self.render_mode = render_mode;
+            self.wireframe = wireframe;
+            self.hud_dirty = true;
+        }
+    }
+
+    pub fn is_model_picker_open(&self) -> bool {
+        self.model_picker_open
+    }
+
+    pub fn set_model_picker(
+        &mut self,
+        open: bool,
+        items: Vec<String>,
+        active_model_name: String,
+    ) {
+        self.set_model_picker_with_parts(
+            open,
+            items,
+            HashMap::new(),
+            self.show_parts,
+            active_model_name,
+        );
+    }
+
+    pub fn set_model_picker_with_parts(
+        &mut self,
+        open: bool,
+        items: Vec<String>,
+        part_assemblies: HashMap<String, String>,
+        show_parts: bool,
+        active_model_name: String,
+    ) {
+        self.model_picker_open = open;
+        self.show_parts = show_parts;
+        if open {
+            self.log_viewer_open = false;
+            self.model_items = items;
+            self.assembly_roots = part_assemblies.values().cloned().collect();
+            self.assembly_colors = build_assembly_color_map(&self.assembly_roots);
+            self.part_assemblies = part_assemblies;
+            if !self.model_items.iter().any(|item| item == NEW_MODEL_ITEM) {
+                self.model_items.push(NEW_MODEL_ITEM.to_string());
+            }
+            self.active_model_name = active_model_name;
+            self.model_scroll_y = 0;
+        }
+        self.last_thumb_rebuild = None;
+        self.dirty = true;
+        self.hud_dirty = true;
+    }
+
+    pub fn set_loading_model(&mut self, name: Option<String>) {
+        if self.loading_model_name != name {
+            self.loading_model_name = name;
+            self.loading_progress = if self.loading_model_name.is_some() {
+                0.08
+            } else {
+                0.0
+            };
+            self.loading_failed = false;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_loading_failed(&mut self, failed: bool) {
+        if self.loading_failed != failed {
+            self.loading_failed = failed;
+            if self.loading_model_name.is_some() {
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn set_loading_progress(&mut self, progress: f32) {
+        let clamped = progress.clamp(0.0, 1.0);
+        if (self.loading_progress - clamped).abs() > 0.01 {
+            self.loading_progress = clamped;
+            if self.loading_model_name.is_some() {
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn set_active_model_highlight(&mut self, name: String) {
+        if self.active_model_name != name {
+            self.active_model_name = name;
+            if self.model_picker_open {
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn set_thumbnail(&mut self, name: String, width: u32, height: u32, rgba: Vec<u8>) {
+        self.compiling_thumbnails.remove(&name);
+        self.failed_thumbnails.remove(&name);
+        self.failed_thumbnail_reasons.remove(&name);
+        self.model_thumbnails
+            .insert(name, ModelThumbnail { width, height, rgba });
+        if self.model_picker_open || self.log_viewer_open {
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_thumbnail_compiling(&mut self, name: String) {
+        self.failed_thumbnails.remove(&name);
+        self.failed_thumbnail_reasons.remove(&name);
+        self.compiling_thumbnails.insert(name);
+        if self.model_picker_open || self.log_viewer_open {
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_thumbnail_failed(&mut self, name: String, reason: String) {
+        self.compiling_thumbnails.remove(&name);
+        self.failed_thumbnails.insert(name.clone());
+        self.failed_thumbnail_reasons.insert(name, reason);
+        if self.model_picker_open || self.log_viewer_open {
+            self.dirty = true;
+        }
+    }
+
+    pub fn format_thumbnail_status(&self) -> String {
+        let mut lines = Vec::new();
+        let mut ongoing: Vec<&String> = self.compiling_thumbnails.iter().collect();
+        ongoing.sort();
+        let mut failed: Vec<(&String, String)> = self
+            .failed_thumbnails
+            .iter()
+            .map(|name| {
+                let reason = self
+                    .failed_thumbnail_reasons
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "failed".to_string());
+                (name, reason)
+            })
+            .collect();
+        failed.sort_by(|left, right| left.0.cmp(right.0));
+
+        if ongoing.is_empty() && failed.is_empty() {
+            return String::new();
+        }
+        lines.push("=== THUMBNAILS ===".to_string());
+        if !ongoing.is_empty() {
+            let names: Vec<&str> = ongoing.iter().map(|s| s.as_str()).collect();
+            lines.push(format!("ongoing ({}): {}", ongoing.len(), names.join(", ")));
+        }
+        if !failed.is_empty() {
+            lines.push(format!("failed ({}):", failed.len()));
+            for (name, reason) in failed {
+                let short_reason = if reason.chars().count() > 96 {
+                    let prefix: String = reason.chars().take(96).collect();
+                    format!("{prefix}...")
+                } else {
+                    reason
+                };
+                lines.push(format!("  {name}: {short_reason}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn has_thumbnail(&self, name: &str) -> bool {
+        self.model_thumbnails.contains_key(name)
+    }
+
+    pub fn scroll_models(&mut self, _delta_y: i32, _view_height: u32) {
+        // All model thumbnails are sized to fit on screen without scrolling.
+    }
+
+    pub fn hit_test_model_item(
+        &self,
+        view_size: size,
+        open_progress: f32,
+        x: i32,
+        y: i32,
+    ) -> Option<String> {
+        if !self.model_picker_open || self.model_items.is_empty() {
+            return None;
+        }
+        let local_x = x - self.panel_offset_x(view_size, open_progress) as i32;
+        let [gx0, gy0, gx1, gy1] = self.model_grid_rect;
+        if local_x < gx0 || local_x >= gx1 || y < gy0 || y >= gy1 {
+            return None;
+        }
+        let cols = self.model_grid_cols.max(1) as i32;
+        let rows = self.model_grid_rows.max(1) as i32;
+        let col = ((local_x - gx0) * cols / (gx1 - gx0).max(1)).clamp(0, cols - 1);
+        let row = ((y - gy0) * rows / (gy1 - gy0).max(1)).clamp(0, rows - 1);
+        let index = (row * cols + col) as usize;
+        self.model_items.get(index).cloned()
+    }
+
+    pub fn is_log_viewer_open(&self) -> bool {
+        self.log_viewer_open
+    }
+
+    pub fn set_font_scale(&mut self, font_scale: f32) {
+        let clamped = font_scale.clamp(0.7, 2.5);
+        if (self.font_scale - clamped).abs() > 0.01 {
+            self.font_scale = clamped;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_log_viewer(&mut self, open: bool, formatted_text: String) {
+        self.log_viewer_open = open;
+        if open {
+            self.model_picker_open = false;
+            self.update_log_text(formatted_text);
+            self.log_scroll_y = 0;
+        }
+        self.dirty = true;
+        self.hud_dirty = true;
+    }
+
+    pub fn update_log_text(&mut self, formatted_text: String) {
+        let text_len = formatted_text.len();
+        self.log_line_count = formatted_text.lines().count() as i32;
+        self.log_text = formatted_text;
+        self.log_style = if text_len > 0 {
+            vec![Attribute {
+                range: 0..text_len,
+                attribute: Style {
+                    color: rgb {
+                        r: srgb_to_linear(222),
+                        g: srgb_to_linear(230),
+                        b: srgb_to_linear(240),
+                    },
+                    style: FontStyle::Normal,
+                },
+            }]
+        } else {
+            Vec::new()
+        };
+        self.dirty = true;
+    }
+
+    pub fn scroll_log(&mut self, delta_y: i32, view_height: u32) {
+        let content_height = (self.log_line_count + 6) * self.line_height_px;
+        let max_scroll = (content_height - view_height as i32).max(0);
+        let next_scroll = (self.log_scroll_y + delta_y).clamp(0, max_scroll);
+        if next_scroll != self.log_scroll_y {
+            self.log_scroll_y = next_scroll;
+            self.dirty = true;
+        }
     }
 
     pub fn is_status_hit(&self, view_size: size, open_progress: f32, x: i32, y: i32) -> bool {
@@ -196,7 +604,9 @@ impl CodeOverlay {
         prompt_focused: bool,
         ime_height_px: i32,
     ) -> UiResult {
-        let need_rebuild = self.dirty
+        let expanded_prompt = prompt_focused && has_key;
+        let overlay_open = open_progress > 0.5;
+        let mut need_rebuild = self.dirty
             || self.cached_image.is_none()
             || self.cached_size != view_size
             || self.cached_scroll_y != scroll_y
@@ -205,6 +615,26 @@ impl CodeOverlay {
             || self.cached_has_key != has_key
             || self.cached_prompt_focused != prompt_focused
             || self.cached_ime_height_px != ime_height_px;
+
+        // While the model grid is open and thumbnails are streaming in, avoid
+        // rebuilding the entire multi-megapixel grid image more than ~3x/sec so
+        // the UI thread stays responsive to touch/scroll events (no ANR).
+        if need_rebuild
+            && self.model_picker_open
+            && self.cached_image.is_some()
+            && self.cached_size == view_size
+            && self.cached_scroll_y == scroll_y
+            && self.last_thumb_rebuild.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(320))
+        {
+            need_rebuild = false;
+        }
+
+        let need_hud_rebuild = self.hud_dirty
+            || self.hud_image.is_none()
+            || self.cached_size != view_size
+            || self.cached_prompt_focused != prompt_focused
+            || self.cached_has_key != has_key
+            || self.cached_hud_overlay_open != overlay_open;
 
         if need_rebuild {
             self.rebuild_image(
@@ -222,19 +652,165 @@ impl CodeOverlay {
             if let (Some(pass), Some(img)) = (self.gpu_pass.as_mut(), self.cached_image.as_ref()) {
                 pass.upload(context, commands, img.as_ref())?;
             }
+            if self.model_picker_open {
+                self.last_thumb_rebuild = Some(std::time::Instant::now());
+            }
             self.dirty = false;
         }
 
-        let expanded_prompt = prompt_focused && has_key;
+        if need_hud_rebuild {
+            self.rebuild_hud_image(view_size, expanded_prompt, overlay_open);
+            if self.hud_pass.is_none() {
+                self.hud_pass = Some(OverlayPass::new(context)?);
+            }
+            if let (Some(pass), Some(img)) = (self.hud_pass.as_mut(), self.hud_image.as_ref()) {
+                pass.upload(context, commands, img.as_ref())?;
+            }
+            self.cached_hud_overlay_open = overlay_open;
+            self.hud_dirty = false;
+        }
+
         let offset_x = if expanded_prompt {
             0.0
         } else {
             self.panel_offset_x(view_size, open_progress)
         };
         if let Some(pass) = self.gpu_pass.as_mut() {
-            pass.draw(context, commands, target, offset_x)?;
+            pass.draw(context, commands, target.clone(), offset_x)?;
+        }
+        if let Some(pass) = self.hud_pass.as_mut() {
+            pass.draw(context, commands, target, 0.0)?;
         }
         Ok(())
+    }
+
+    fn rebuild_hud_image(
+        &mut self,
+        view_size: size,
+        expanded_prompt: bool,
+        overlay_open: bool,
+    ) {
+        let mut hud_img = Image::fill(
+            view_size,
+            rgba8 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+        );
+        self.bug_rect = [0, 0, 0, 0];
+        self.models_rect = [0, 0, 0, 0];
+        self.parts_rect = [0, 0, 0, 0];
+        self.view_mode_rect = [0, 0, 0, 0];
+        self.wireframe_rect = [0, 0, 0, 0];
+        self.submit_rect = [0, 0, 0, 0];
+
+        if !expanded_prompt {
+            let top_inset = (view_size.y as i32 / 18).clamp(96, 192);
+            let button_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+            let button_radius = button_size / 2;
+            let gap = 20;
+            let mut right_edge = view_size.x as i32 - 36;
+            let by0 = top_inset;
+            let by1 = by0 + button_size;
+
+            // Bug icon button appears when the code overlay is open.
+            if overlay_open {
+                let bx1 = right_edge;
+                let bx0 = (bx1 - button_size).max(0);
+                self.bug_rect = [bx0, by0, bx1, by1];
+                draw_bug_button(
+                    &mut hud_img.as_mut(),
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
+                    button_radius,
+                    self.log_viewer_open,
+                );
+                right_edge = bx0 - gap;
+            }
+
+            // Model drawer button is always accessible (with or without code overlay).
+            let lx1 = right_edge;
+            let lx0 = (lx1 - button_size).max(0);
+            self.models_rect = [lx0, by0, lx1, by1];
+            draw_models_button(
+                &mut hud_img.as_mut(),
+                lx0,
+                by0,
+                lx1,
+                by1,
+                button_radius,
+                self.model_picker_open,
+            );
+            right_edge = lx0 - gap;
+
+            // Wireframe toggle and render-mode cycle buttons are always accessible
+            // outside the model grid and log viewer. Inside the model grid, show
+            // the parts visibility toggle button instead.
+            if self.model_picker_open {
+                let px1 = right_edge;
+                let px0 = (px1 - button_size).max(0);
+                self.parts_rect = [px0, by0, px1, by1];
+                draw_parts_button(
+                    &mut hud_img.as_mut(),
+                    px0,
+                    by0,
+                    px1,
+                    by1,
+                    button_radius,
+                    self.show_parts,
+                );
+            } else if !self.log_viewer_open {
+                let wx1 = right_edge;
+                let wx0 = (wx1 - button_size).max(0);
+                self.wireframe_rect = [wx0, by0, wx1, by1];
+                draw_wireframe_button(
+                    &mut hud_img.as_mut(),
+                    wx0,
+                    by0,
+                    wx1,
+                    by1,
+                    button_radius,
+                    self.wireframe,
+                );
+                right_edge = wx0 - gap;
+
+                let vx1 = right_edge;
+                let vx0 = (vx1 - button_size).max(0);
+                self.view_mode_rect = [vx0, by0, vx1, by1];
+                draw_view_mode_button(
+                    &mut hud_img.as_mut(),
+                    vx0,
+                    by0,
+                    vx1,
+                    by1,
+                    button_radius,
+                    self.render_mode,
+                );
+                right_edge = vx0 - gap;
+
+                if overlay_open {
+                    let sx1 = right_edge;
+                    let sx0 = (sx1 - button_size).max(0);
+                    self.submit_rect = [sx0, by0, sx1, by1];
+                    draw_upload_button(
+                        &mut hud_img.as_mut(),
+                        sx0,
+                        by0,
+                        sx1,
+                        by1,
+                        button_radius,
+                        self.submit_state,
+                    );
+                }
+            }
+        }
+
+        premultiply_alpha(&mut hud_img.as_mut());
+        self.hud_image = Some(hud_img);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -249,7 +825,10 @@ impl CodeOverlay {
         ime_height_px: i32,
     ) {
         let font = text::default_font();
-        let target_pixel_height = (view_size.y / 38).clamp(18, 34);
+        let base_pixel_height = (view_size.y / 56).clamp(24, 56) as f32;
+        let target_pixel_height = (base_pixel_height * self.font_scale)
+            .round()
+            .clamp(18.0, 128.0) as u32;
         let scale = Ratio {
             num: target_pixel_height,
             div: font[0].units_per_em() as u32,
@@ -296,7 +875,6 @@ impl CodeOverlay {
                     a: 215,
                 },
             );
-            self.new_rect = [0, 0, 0, 0];
             let bar_h = (target_pixel_height as i32 * 2 + 24).clamp(76, 108);
             let button_y0 = top_inset;
             let button_y1 = button_y0 + bar_h;
@@ -429,85 +1007,581 @@ impl CodeOverlay {
                 },
             );
 
-            // Render syntax-highlighted code using ui::text::View.
-            let mut view = View::new(Borrowed {
-                text: self.source.as_str(),
-                style: &self.style,
-            });
-            view.paint(
-                img.as_mut(),
-                view_size,
-                scale,
-                xy {
-                    x: text_left / scale,
-                    y: (top_inset - scroll_y) / scale,
-                },
-            );
+            // Render model thumbnail grid (sized to fit all items without scrolling),
+            // replay log viewer, or syntax-highlighted code.
+            if self.model_picker_open {
+                fill_rect(
+                    &mut img.as_mut(),
+                    self.handle_width,
+                    0,
+                    view_size.x as i32,
+                    view_size.y as i32,
+                    rgba8 {
+                        r: 14,
+                        g: 18,
+                        b: 26,
+                        a: 248,
+                    },
+                );
+                let button_row_h = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+                let gx0 = text_left;
+                let gx1 = (view_size.x as i32 - 32).max(gx0 + 1);
+                let gy0 = top_inset + button_row_h + 24;
+                let gy1 = (view_size.y as i32 - 48).max(gy0 + 1);
+                let count = self.model_items.len().max(1);
+                let (cols, rows) = compute_grid_layout(count, gx1 - gx0, gy1 - gy0);
+                self.model_grid_rect = [gx0, gy0, gx1, gy1];
+                self.model_grid_cols = cols;
+                self.model_grid_rows = rows;
 
-            // Top-right thumb-sized circular "+" icon button below status bar.
-            let new_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
-            let new_radius = new_size / 2;
-            let nx1 = view_size.x as i32 - 36;
-            let nx0 = (nx1 - new_size).max(text_left);
-            let ny0 = top_inset;
-            let ny1 = ny0 + new_size;
-            self.new_rect = [nx0, ny0, nx1, ny1];
-            fill_rounded_rect(
-                &mut img.as_mut(),
-                nx0,
-                ny0 + 6,
-                nx1,
-                ny1 + 6,
-                new_radius,
-                rgba8 {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 95,
-                },
-            );
-            fill_rounded_rect(
-                &mut img.as_mut(),
-                nx0,
-                ny0,
-                nx1,
-                ny1,
-                new_radius,
-                rgba8 {
-                    r: 46,
-                    g: 62,
-                    b: 84,
-                    a: 245,
-                },
-            );
-            let plus_center_x = (nx0 + nx1) / 2;
-            let plus_center_y = (ny0 + ny1) / 2;
-            let plus_half_len = new_size / 4;
-            let plus_half_thick = (new_size / 22).max(5);
-            let plus_color = rgba8 {
-                r: 235,
-                g: 242,
-                b: 250,
-                a: 255,
-            };
-            fill_rounded_rect(
-                &mut img.as_mut(),
-                plus_center_x - plus_half_len,
-                plus_center_y - plus_half_thick,
-                plus_center_x + plus_half_len,
-                plus_center_y + plus_half_thick,
-                plus_half_thick,
-                plus_color,
-            );
-            fill_rounded_rect(
-                &mut img.as_mut(),
-                plus_center_x - plus_half_thick,
-                plus_center_y - plus_half_len,
-                plus_center_x + plus_half_thick,
-                plus_center_y + plus_half_len,
-                plus_half_thick,
-                plus_color,
-            );
+                let cell_w = (gx1 - gx0) as f32 / cols as f32;
+                let cell_h = (gy1 - gy0) as f32 / rows as f32;
+                let gap = (cell_w.min(cell_h) * 0.08).clamp(4.0, 14.0) as i32;
+
+                for (index, item) in self.model_items.iter().enumerate() {
+                    let col = (index % cols) as i32;
+                    let row = (index / cols) as i32;
+                    let cx0 = gx0 + (col as f32 * cell_w).round() as i32 + gap / 2;
+                    let cy0 = gy0 + (row as f32 * cell_h).round() as i32 + gap / 2;
+                    let cx1 = gx0 + ((col + 1) as f32 * cell_w).round() as i32 - gap / 2;
+                    let cy1 = gy0 + ((row + 1) as f32 * cell_h).round() as i32 - gap / 2;
+                    if cx1 <= cx0 || cy1 <= cy0 {
+                        continue;
+                    }
+                    let corner = ((cx1 - cx0).min(cy1 - cy0) / 8).clamp(6, 20);
+                    if item == NEW_MODEL_ITEM {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            cx0,
+                            cy0,
+                            cx1,
+                            cy1,
+                            corner,
+                            rgba8 {
+                                r: 46,
+                                g: 76,
+                                b: 118,
+                                a: 245,
+                            },
+                        );
+                        let plus_cx = (cx0 + cx1) / 2;
+                        let plus_cy = (cy0 + cy1) / 2;
+                        let plus_half_len = ((cx1 - cx0).min(cy1 - cy0) / 4).max(12);
+                        let plus_half_thick = (plus_half_len / 5).max(4);
+                        let plus_color = rgba8 {
+                            r: 235,
+                            g: 242,
+                            b: 250,
+                            a: 255,
+                        };
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            plus_cx - plus_half_len,
+                            plus_cy - plus_half_thick,
+                            plus_cx + plus_half_len,
+                            plus_cy + plus_half_thick,
+                            plus_half_thick,
+                            plus_color,
+                        );
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            plus_cx - plus_half_thick,
+                            plus_cy - plus_half_len,
+                            plus_cx + plus_half_thick,
+                            plus_cy + plus_half_len,
+                            plus_half_thick,
+                            plus_color,
+                        );
+                        continue;
+                    }
+                    let is_active = *item == self.active_model_name;
+                    let is_compiling = self.compiling_thumbnails.contains(item);
+                    let is_failed = self.failed_thumbnails.contains(item);
+                    if is_active {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            cx0 - 3,
+                            cy0 - 3,
+                            cx1 + 3,
+                            cy1 + 3,
+                            corner + 2,
+                            rgba8 {
+                                r: 92,
+                                g: 175,
+                                b: 255,
+                                a: 255,
+                            },
+                        );
+                    } else if is_compiling {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            cx0 - 3,
+                            cy0 - 3,
+                            cx1 + 3,
+                            cy1 + 3,
+                            corner + 2,
+                            rgba8 {
+                                r: 245,
+                                g: 190,
+                                b: 72,
+                                a: 255,
+                            },
+                        );
+                    }
+                    let placeholder_bg = if is_failed {
+                        rgba8 {
+                            r: 86,
+                            g: 30,
+                            b: 34,
+                            a: 245,
+                        }
+                    } else {
+                        placeholder_color_for_name(item)
+                    };
+                    fill_rounded_rect(&mut img.as_mut(), cx0, cy0, cx1, cy1, corner, placeholder_bg);
+                    // Draw assembly/part badge FIRST so the rendered thumbnail sits over it
+                    // if they overlap, and keep badge compact.
+                    let badge_r = ((cx1 - cx0).min(cy1 - cy0) / 10).clamp(8, 16);
+                    let badge_cx = cx1 - badge_r - 6;
+                    let badge_cy = cy0 + badge_r + 6;
+                    if let Some(assembly_name) = self.part_assemblies.get(item) {
+                        let color = self
+                            .assembly_colors
+                            .get(assembly_name)
+                            .copied()
+                            .unwrap_or_else(|| rgba8 {
+                                r: 245,
+                                g: 190,
+                                b: 72,
+                                a: 255,
+                            });
+                        draw_cog_icon(&mut img.as_mut(), badge_cx, badge_cy, badge_r as f32, color);
+                    } else if self.assembly_roots.contains(item) {
+                        let color = self
+                            .assembly_colors
+                            .get(item)
+                            .copied()
+                            .unwrap_or_else(|| rgba8 {
+                                r: 96,
+                                g: 224,
+                                b: 182,
+                                a: 255,
+                            });
+                        draw_assembly_icon(
+                            &mut img.as_mut(),
+                            badge_cx,
+                            badge_cy,
+                            badge_r,
+                            color,
+                        );
+                    }
+                    if let Some(thumb) = self.model_thumbnails.get(item) {
+                        blit_thumbnail(
+                            &mut img.as_mut(),
+                            thumb,
+                            cx0 + 2,
+                            cy0 + 2,
+                            cx1 - 2,
+                            cy1 - 2,
+                        );
+                    } else if is_failed {
+                        let cell_w = cx1 - cx0;
+                        let cell_h = cy1 - cy0;
+                        let cross_r = (cell_w.min(cell_h) / 5).max(8);
+                        draw_cross_icon(
+                            &mut img.as_mut(),
+                            (cx0 + cx1) / 2,
+                            cy0 + (cell_h * 38) / 100,
+                            cross_r,
+                        );
+                        let stem = item.strip_suffix(".ulam").unwrap_or(item.as_str());
+                        let label_px = ((cell_w / 10).clamp(14, 24)) as u32;
+                        let label_scale = Ratio {
+                            num: label_px,
+                            div: font[0].units_per_em() as u32,
+                        };
+                        let max_chars = ((cell_w - 16) / (label_px as i32 * 3 / 5).max(1)).max(4) as usize;
+                        let display_label: String = stem.chars().take(max_chars).collect();
+                        let label_w = display_label.chars().count() as i32 * (label_px as i32 * 3 / 5);
+                        let label_x = ((cx0 + cx1 - label_w) / 2).max(cx0 + 6);
+                        let label_y = cy1 - label_px as i32 - 14;
+                        let mut label_view = text::text(&display_label);
+                        label_view.paint(
+                            img.as_mut(),
+                            view_size,
+                            label_scale,
+                            xy {
+                                x: label_x / label_scale,
+                                y: label_y / label_scale,
+                            },
+                        );
+                    } else if is_compiling {
+                        let mid_x = (cx0 + cx1) / 2;
+                        let mid_y = (cy0 + cy1) / 2;
+                        let dot_radius = ((cx1 - cx0).min(cy1 - cy0) / 14).max(4);
+                        let dot_step = dot_radius * 3;
+                        let dot_color = rgba8 {
+                            r: 250,
+                            g: 210,
+                            b: 105,
+                            a: 255,
+                        };
+                        for offset in [-dot_step, 0, dot_step] {
+                            fill_rounded_rect(
+                                &mut img.as_mut(),
+                                mid_x + offset - dot_radius,
+                                mid_y - dot_radius,
+                                mid_x + offset + dot_radius,
+                                mid_y + dot_radius,
+                                dot_radius,
+                                dot_color,
+                            );
+                        }
+                    }
+                }
+            } else if self.log_viewer_open {
+                fill_rect(
+                    &mut img.as_mut(),
+                    self.handle_width,
+                    0,
+                    view_size.x as i32,
+                    view_size.y as i32,
+                    rgba8 {
+                        r: 14,
+                        g: 18,
+                        b: 26,
+                        a: 245,
+                    },
+                );
+                let mut log_view = View::new(Borrowed {
+                    text: self.log_text.as_str(),
+                    style: &self.log_style,
+                });
+                log_view.paint(
+                    img.as_mut(),
+                    view_size,
+                    scale,
+                    xy {
+                        x: text_left / scale,
+                        y: (top_inset + 140 - self.log_scroll_y) / scale,
+                    },
+                );
+            } else if self.loading_model_name.is_some() {
+                // App contract: never show a mismatched previous 3D model behind new code.
+                // Paint an opaque dark backdrop with the incoming model's thumbnail centered.
+                fill_rect(
+                    &mut img.as_mut(),
+                    0,
+                    0,
+                    view_size.x as i32,
+                    view_size.y as i32,
+                    rgba8 {
+                        r: 18,
+                        g: 22,
+                        b: 30,
+                        a: 255,
+                    },
+                );
+                let thumb_size = (view_size.x.min(view_size.y) as i32 / 3).clamp(240, 520);
+                let tx0 = (view_size.x as i32 - thumb_size) / 2;
+                let ty0 = (view_size.y as i32 - thumb_size) / 2;
+                let tx1 = tx0 + thumb_size;
+                let ty1 = ty0 + thumb_size;
+                let corner = (thumb_size / 10).clamp(16, 40);
+                if let Some(ref loading_name) = self.loading_model_name {
+                    if self.loading_failed {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            tx0 - 4,
+                            ty0 - 4,
+                            tx1 + 4,
+                            ty1 + 4,
+                            corner + 4,
+                            rgba8 {
+                                r: 214,
+                                g: 76,
+                                b: 68,
+                                a: 235,
+                            },
+                        );
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            tx0,
+                            ty0,
+                            tx1,
+                            ty1,
+                            corner,
+                            rgba8 {
+                                r: 86,
+                                g: 30,
+                                b: 34,
+                                a: 245,
+                            },
+                        );
+                        draw_cross_icon(
+                            &mut img.as_mut(),
+                            (tx0 + tx1) / 2,
+                            ty0 + (thumb_size * 40) / 100,
+                            (thumb_size / 5).max(20),
+                        );
+                        let stem = loading_name
+                            .strip_suffix(".ulam")
+                            .unwrap_or(loading_name.as_str());
+                        let label_px = ((thumb_size / 11).clamp(20, 32)) as u32;
+                        let label_scale = Ratio {
+                            num: label_px,
+                            div: font[0].units_per_em() as u32,
+                        };
+                        let label_w = stem.chars().count() as i32 * (label_px as i32 * 3 / 5);
+                        let label_x = ((tx0 + tx1 - label_w) / 2).max(tx0 + 12);
+                        let label_y = ty1 - label_px as i32 - 24;
+                        let mut label_view = text::text(stem);
+                        label_view.paint(
+                            img.as_mut(),
+                            view_size,
+                            label_scale,
+                            xy {
+                                x: label_x / label_scale,
+                                y: label_y / label_scale,
+                            },
+                        );
+
+                        // AI retry pill integrated right below the failed preview tile.
+                        let pill_h = (thumb_size / 4).clamp(76, 108);
+                        let pill_w = (thumb_size).max(pill_h * 3);
+                        let px0 = (view_size.x as i32 - pill_w) / 2;
+                        let px1 = px0 + pill_w;
+                        let py0 = ty1 + 40;
+                        let py1 = py0 + pill_h;
+                        let cy = (py0 + py1) / 2;
+                        let icon_r = (pill_h as f32 * 0.32) as i32;
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            px0,
+                            py0 + 6,
+                            px1,
+                            py1 + 6,
+                            pill_h / 2,
+                            rgba8 {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: 95,
+                            },
+                        );
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            px0,
+                            py0,
+                            px1,
+                            py1,
+                            pill_h / 2,
+                            rgba8 {
+                                r: 214,
+                                g: 76,
+                                b: 68,
+                                a: 245,
+                            },
+                        );
+                        let white = rgba8 {
+                            r: 255,
+                            g: 255,
+                            b: 255,
+                            a: 255,
+                        };
+                        draw_warning_icon(&mut img.as_mut(), px0 + pill_w / 4, cy, icon_r, white);
+                        draw_arrow_right_icon(
+                            &mut img.as_mut(),
+                            px0 + pill_w / 2,
+                            cy,
+                            (icon_r * 4) / 5,
+                            white,
+                        );
+                        draw_sparkles_icon(
+                            &mut img.as_mut(),
+                            px0 + (pill_w * 3) / 4,
+                            cy,
+                            (icon_r * 4) / 5,
+                        );
+                        self.status_rect = [px0, py0, px1, py1];
+                    } else {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            tx0 - 4,
+                            ty0 - 4,
+                            tx1 + 4,
+                            ty1 + 4,
+                            corner + 4,
+                            rgba8 {
+                                r: 92,
+                                g: 175,
+                                b: 255,
+                                a: 220,
+                            },
+                        );
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            tx0,
+                            ty0,
+                            tx1,
+                            ty1,
+                            corner,
+                            placeholder_color_for_name(loading_name),
+                        );
+                        if let Some(thumb) = self.model_thumbnails.get(loading_name) {
+                            blit_thumbnail(
+                                &mut img.as_mut(),
+                                thumb,
+                                tx0 + 8,
+                                ty0 + 8,
+                                tx1 - 8,
+                                ty1 - 8,
+                            );
+                        } else {
+                            let mid_x = (tx0 + tx1) / 2;
+                            let mid_y = (ty0 + ty1) / 2;
+                            let dot_radius = (thumb_size / 18).max(8);
+                            let dot_step = dot_radius * 3;
+                            let dot_color = rgba8 {
+                                r: 250,
+                                g: 210,
+                                b: 105,
+                                a: 255,
+                            };
+                            for offset in [-dot_step, 0, dot_step] {
+                                fill_rounded_rect(
+                                    &mut img.as_mut(),
+                                    mid_x + offset - dot_radius,
+                                    mid_y - dot_radius,
+                                    mid_x + offset + dot_radius,
+                                    mid_y + dot_radius,
+                                    dot_radius,
+                                    dot_color,
+                                );
+                            }
+                        }
+
+                        // Child-friendly zero-text visual compilation progress bar + 4 stage icons.
+                        let bar_w = thumb_size;
+                        let bar_h = (thumb_size / 26).clamp(14, 24);
+                        let bar_x0 = tx0;
+                        let bar_y0 = ty1 + 36;
+                        let bar_x1 = bar_x0 + bar_w;
+                        let bar_y1 = bar_y0 + bar_h;
+                        let bar_r = bar_h / 2;
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            bar_x0,
+                            bar_y0,
+                            bar_x1,
+                            bar_y1,
+                            bar_r,
+                            rgba8 {
+                                r: 36,
+                                g: 46,
+                                b: 62,
+                                a: 240,
+                            },
+                        );
+                        let fill_w = ((bar_w as f32 * self.loading_progress.clamp(0.08, 1.0))
+                            .round() as i32)
+                            .clamp(bar_h, bar_w);
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            bar_x0,
+                            bar_y0,
+                            bar_x0 + fill_w,
+                            bar_y1,
+                            bar_r,
+                            rgba8 {
+                                r: 92,
+                                g: 175,
+                                b: 255,
+                                a: 255,
+                            },
+                        );
+
+                        // 4 stage icons below progress bar: modules -> parse -> eval -> mesh/GLB
+                        let stage_thresholds = [0.15f32, 0.32, 0.50, 0.88];
+                        let stage_y = bar_y1 + 52;
+                        let stage_r = (thumb_size / 14).clamp(18, 28);
+                        let active_fg = rgba8 {
+                            r: 92,
+                            g: 196,
+                            b: 255,
+                            a: 255,
+                        };
+                        let dim_fg = rgba8 {
+                            r: 72,
+                            g: 86,
+                            b: 108,
+                            a: 220,
+                        };
+                        for (stage_index, threshold) in stage_thresholds.iter().enumerate() {
+                            let sx = bar_x0
+                                + ((bar_w as f32 * (stage_index as f32 + 0.5)) / 4.0) as i32;
+                            let color = if self.loading_progress >= *threshold {
+                                active_fg
+                            } else {
+                                dim_fg
+                            };
+                            match stage_index {
+                                0 => {
+                                    let half = (stage_r * 3) / 4;
+                                    draw_line(&mut img.as_mut(), sx - half, stage_y - half / 2, sx + half, stage_y - half / 2, 2.5, color);
+                                    draw_line(&mut img.as_mut(), sx - half, stage_y, sx + half, stage_y, 2.5, color);
+                                    draw_line(&mut img.as_mut(), sx - half, stage_y + half / 2, sx + half, stage_y + half / 2, 2.5, color);
+                                }
+                                1 => {
+                                    let half = (stage_r * 3) / 4;
+                                    draw_line(&mut img.as_mut(), sx - half / 3, stage_y - half / 2, sx - half, stage_y, 2.5, color);
+                                    draw_line(&mut img.as_mut(), sx - half, stage_y, sx - half / 3, stage_y + half / 2, 2.5, color);
+                                    draw_line(&mut img.as_mut(), sx + half / 3, stage_y - half / 2, sx + half, stage_y, 2.5, color);
+                                    draw_line(&mut img.as_mut(), sx + half, stage_y, sx + half / 3, stage_y + half / 2, 2.5, color);
+                                }
+                                2 => {
+                                    draw_cog_icon(&mut img.as_mut(), sx, stage_y, stage_r as f32 * 0.9, color);
+                                }
+                                _ => {
+                                    draw_assembly_icon(&mut img.as_mut(), sx, stage_y, (stage_r * 9) / 10, color);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut view = View::new(Borrowed {
+                    text: self.source.as_str(),
+                    style: &self.style,
+                });
+                view.paint(
+                    img.as_mut(),
+                    view_size,
+                    scale,
+                    xy {
+                        x: text_left / scale,
+                        y: (top_inset - scroll_y) / scale,
+                    },
+                );
+            }
+        }
+
+        // Hide bottom prompt bar, mic, camera, and status pill while showing the model grid or logs.
+        if self.model_picker_open || self.log_viewer_open {
+            self.prompt_rect = [0, 0, 0, 0];
+            self.mic_rect = [0, 0, 0, 0];
+            self.camera_rect = [0, 0, 0, 0];
+            self.status_rect = [0, 0, 0, 0];
+            premultiply_alpha(&mut img.as_mut());
+            self.cached_size = view_size;
+            self.cached_scroll_y = scroll_y;
+            self.cached_status = status.to_string();
+            self.cached_prompt = prompt.to_string();
+            self.cached_has_key = has_key;
+            self.cached_prompt_focused = prompt_focused;
+            self.cached_ime_height_px = ime_height_px;
+            self.cached_image = Some(img);
+            return;
         }
 
         // Bottom prompt bar / Material 3 pill button comfortably above Android's navigation bar.
@@ -780,8 +1854,9 @@ impl CodeOverlay {
             draw_mic_icon(&mut img.as_mut(), (mx0 + mx1) / 2, (button_y0 + button_y1) / 2, bar_h / 2);
         }
 
-        // Optional status line / icon button right above the prompt bar.
-        if !status.is_empty() {
+        // Optional status line / icon button right above the prompt bar
+        // (skip when the loading-error screen is already showing the integrated AI retry pill).
+        if !status.is_empty() && !(self.loading_model_name.is_some() && self.loading_failed) {
             let status_h = (target_pixel_height as i32 * 2).clamp(48, 72);
             let sy1 = py0 - 16;
             let sy0 = (sy1 - status_h).max(0);
@@ -1096,6 +2171,921 @@ fn premultiply_alpha(target: &mut Image<&mut [rgba8]>) {
             pixel.g = ((pixel.g as u16 * alpha + 127) / 255) as u8;
             pixel.b = ((pixel.b as u16 * alpha + 127) / 255) as u8;
         }
+    }
+}
+
+fn compute_grid_layout(count: usize, width: i32, height: i32) -> (usize, usize) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let mut best_cols = 1usize;
+    let mut best_rows = count.max(1);
+    let mut best_tile = 0.0f32;
+    for cols in 1..=count.max(1) {
+        let rows = (count + cols - 1) / cols;
+        let tile = (w / cols as f32).min(h / rows as f32);
+        if tile > best_tile {
+            best_tile = tile;
+            best_cols = cols;
+            best_rows = rows;
+        }
+    }
+    (best_cols, best_rows)
+}
+
+fn placeholder_color_for_name(name: &str) -> rgba8 {
+    let mut hash: u32 = 2166136261;
+    for byte in name.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let r = 34 + ((hash & 0xFF) % 42) as u8;
+    let g = 42 + (((hash >> 8) & 0xFF) % 48) as u8;
+    let b = 58 + (((hash >> 16) & 0xFF) % 60) as u8;
+    rgba8 { r, g, b, a: 235 }
+}
+
+fn blit_thumbnail(
+    target: &mut Image<&mut [rgba8]>,
+    thumb: &ModelThumbnail,
+    dst_x0: i32,
+    dst_y0: i32,
+    dst_x1: i32,
+    dst_y1: i32,
+) {
+    if thumb.width == 0 || thumb.height == 0 {
+        return;
+    }
+    let dst_w = (dst_x1 - dst_x0).max(1) as f32;
+    let dst_h = (dst_y1 - dst_y0).max(1) as f32;
+    let img_w = target.size.x as i32;
+    let img_h = target.size.y as i32;
+    let src_w = thumb.width as usize;
+    let src_h = thumb.height as usize;
+
+    // Fit thumbnail inside destination cell while preserving aspect ratio.
+    // Use bilinear filtering when magnifying (scale > 1.0) for crisp enlarged
+    // previews, and fast nearest sampling when minifying small grid cells.
+    let scale = (dst_w / src_w as f32).min(dst_h / src_h as f32);
+    let draw_w = (src_w as f32 * scale).round() as i32;
+    let draw_h = (src_h as f32 * scale).round() as i32;
+    let ox = dst_x0 + ((dst_x1 - dst_x0) - draw_w) / 2;
+    let oy = dst_y0 + ((dst_y1 - dst_y0) - draw_h) / 2;
+    let inv_scale = 1.0 / scale.max(0.0001);
+
+    if scale <= 1.05 {
+        for dy in 0..draw_h {
+            let py = oy + dy;
+            if py < 0 || py >= img_h {
+                continue;
+            }
+            let sy = ((dy as usize * src_h) / draw_h.max(1) as usize).min(src_h - 1);
+            for dx in 0..draw_w {
+                let px = ox + dx;
+                if px < 0 || px >= img_w {
+                    continue;
+                }
+                let sx = ((dx as usize * src_w) / draw_w.max(1) as usize).min(src_w - 1);
+                let offset = (sy * src_w + sx) * 4;
+                if offset + 3 >= thumb.rgba.len() {
+                    continue;
+                }
+                let a = thumb.rgba[offset + 3];
+                if a == 0 {
+                    continue;
+                }
+                target[xy {
+                    x: px as u32,
+                    y: py as u32,
+                }] = rgba8 {
+                    r: thumb.rgba[offset],
+                    g: thumb.rgba[offset + 1],
+                    b: thumb.rgba[offset + 2],
+                    a,
+                };
+            }
+        }
+        return;
+    }
+
+    let sample_rgba = |sx: usize, sy: usize| -> [f32; 4] {
+        let offset = (sy * src_w + sx) * 4;
+        if offset + 3 >= thumb.rgba.len() {
+            return [0.0; 4];
+        }
+        [
+            thumb.rgba[offset] as f32,
+            thumb.rgba[offset + 1] as f32,
+            thumb.rgba[offset + 2] as f32,
+            thumb.rgba[offset + 3] as f32,
+        ]
+    };
+
+    for dy in 0..draw_h {
+        let py = oy + dy;
+        if py < 0 || py >= img_h {
+            continue;
+        }
+        let fy = ((dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let ty = fy - y0 as f32;
+        for dx in 0..draw_w {
+            let px = ox + dx;
+            if px < 0 || px >= img_w {
+                continue;
+            }
+            let fx = ((dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let tx = fx - x0 as f32;
+
+            let c00 = sample_rgba(x0, y0);
+            let c10 = sample_rgba(x1, y0);
+            let c01 = sample_rgba(x0, y1);
+            let c11 = sample_rgba(x1, y1);
+
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+
+            let a = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+            if a < 1.0 {
+                continue;
+            }
+            let r = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+            let g = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+            let b = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+            target[xy {
+                x: px as u32,
+                y: py as u32,
+            }] = rgba8 {
+                r: r.clamp(0.0, 255.0) as u8,
+                g: g.clamp(0.0, 255.0) as u8,
+                b: b.clamp(0.0, 255.0) as u8,
+                a: a.clamp(0.0, 255.0) as u8,
+            };
+        }
+    }
+}
+
+fn draw_cross_icon(target: &mut Image<&mut [rgba8]>, cx: i32, cy: i32, radius: i32) {
+    let thick = (radius / 4).max(2);
+    let color = rgba8 {
+        r: 248,
+        g: 175,
+        b: 175,
+        a: 255,
+    };
+    let img_w = target.size.x as i32;
+    let img_h = target.size.y as i32;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if (dx - dy).abs() <= thick || (dx + dy).abs() <= thick {
+                let px = cx + dx;
+                let py = cy + dy;
+                if px >= 0 && px < img_w && py >= 0 && py < img_h {
+                    target[xy {
+                        x: px as u32,
+                        y: py as u32,
+                    }] = color;
+                }
+            }
+        }
+    }
+}
+
+fn build_assembly_color_map(roots: &HashSet<String>) -> HashMap<String, rgba8> {
+    // Assign each unique top-level assembly a distinct sequential color.
+    const PALETTE: &[rgba8] = &[
+        rgba8 { r: 72,  g: 202, b: 228, a: 255 }, // cyan
+        rgba8 { r: 255, g: 122, b: 102, a: 255 }, // coral
+        rgba8 { r: 152, g: 222, b: 102, a: 255 }, // lime
+        rgba8 { r: 186, g: 148, b: 255, a: 255 }, // violet
+        rgba8 { r: 255, g: 204, b: 77,  a: 255 }, // gold
+        rgba8 { r: 255, g: 132, b: 196, a: 255 }, // pink
+        rgba8 { r: 96,  g: 224, b: 182, a: 255 }, // mint
+        rgba8 { r: 120, g: 176, b: 255, a: 255 }, // sky
+    ];
+    let mut sorted: Vec<&String> = roots.iter().collect();
+    sorted.sort();
+    sorted
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| (name.clone(), PALETTE[index % PALETTE.len()]))
+        .collect()
+}
+
+/// Draws a flat-topped 6-tooth mechanical gear/cog (distinct from a spiky sun icon).
+fn draw_cog_icon(
+    target: &mut Image<&mut [rgba8]>,
+    cx: i32,
+    cy: i32,
+    outer_r: f32,
+    color: rgba8,
+) {
+    let w = target.size.x as i32;
+    let h = target.size.y as i32;
+    let stride = target.stride as usize;
+    let pad = outer_r.ceil() as i32 + 2;
+    let x0 = (cx - pad).clamp(0, w);
+    let x1 = (cx + pad).clamp(0, w);
+    let y0 = (cy - pad).clamp(0, h);
+    let y1 = (cy + pad).clamp(0, h);
+    let root_r = outer_r * 0.72;
+    let tip_r = outer_r;
+    let hole_r = outer_r * 0.36;
+    let tooth_count = 6.0f32;
+    let sector = std::f32::consts::TAU / tooth_count;
+
+    for y in y0..y1 {
+        let dy = (y - cy) as f32;
+        let row = y as usize * stride;
+        for x in x0..x1 {
+            let dx = (x - cx) as f32;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let angle = (dy.atan2(dx) + std::f32::consts::TAU) % std::f32::consts::TAU;
+            let phase = (angle % sector) / sector; // 0..1 within one tooth period
+            // Square-shouldered flat-top tooth occupying ~44% of each period.
+            let in_tooth = (phase - 0.5).abs() < 0.22;
+            let gear_r = if in_tooth { tip_r } else { root_r };
+            let outer_cov = (gear_r + 0.5 - dist).clamp(0.0, 1.0);
+            let inner_cov = (dist + 0.5 - hole_r).clamp(0.0, 1.0);
+            let cov = outer_cov.min(inner_cov);
+            if cov <= 0.0 {
+                continue;
+            }
+            let src_a = (color.a as f32 / 255.0) * cov;
+            let inv = 1.0 - src_a;
+            let dst = &mut target.data[row + x as usize];
+            let dst_a = dst.a as f32 / 255.0;
+            let out_a = src_a + dst_a * inv;
+            if out_a > 0.0 {
+                dst.r = ((color.r as f32 * src_a + dst.r as f32 * dst_a * inv) / out_a) as u8;
+                dst.g = ((color.g as f32 * src_a + dst.g as f32 * dst_a * inv) / out_a) as u8;
+                dst.b = ((color.b as f32 * src_a + dst.b as f32 * dst_a * inv) / out_a) as u8;
+                dst.a = (out_a * 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Draws a distinct solid isometric cube badge to mark top-level assembly/root models.
+fn draw_assembly_icon(
+    target: &mut Image<&mut [rgba8]>,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    color: rgba8,
+) {
+    let rf = r as f32;
+    let dx = (rf * 0.866) as i32;
+    let dy = (rf * 0.5) as i32;
+    let thick = (rf * 0.14).max(1.8);
+    let top = (cx, cy - r);
+    let top_right = (cx + dx, cy - dy);
+    let bottom_right = (cx + dx, cy + dy);
+    let bottom = (cx, cy + r);
+    let bottom_left = (cx - dx, cy + dy);
+    let top_left = (cx - dx, cy - dy);
+    let center = (cx, cy);
+
+    // Outer hexagonal cube silhouette + inner Y-edges in assembly color.
+    for ((ax, ay), (bx, by)) in [
+        (top, top_right),
+        (top_right, bottom_right),
+        (bottom_right, bottom),
+        (bottom, bottom_left),
+        (bottom_left, top_left),
+        (top_left, top),
+    ] {
+        draw_line(target, ax, ay, bx, by, thick, color);
+    }
+    for (bx, by) in [top_left, top_right, bottom] {
+        draw_line(target, center.0, center.1, bx, by, thick * 0.85, color);
+    }
+}
+
+fn draw_parts_button(
+    target: &mut Image<&mut [rgba8]>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    active: bool,
+) {
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 6,
+        x1,
+        y1 + 6,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let bg = if active {
+        rgba8 {
+            r: 68,
+            g: 96,
+            b: 142,
+            a: 245,
+        }
+    } else {
+        rgba8 {
+            r: 36,
+            g: 44,
+            b: 58,
+            a: 235,
+        }
+    };
+    fill_rounded_rect(target, x0, y0, x1, y1, radius, bg);
+
+    let cx = (x0 + x1) / 2;
+    let cy = (y0 + y1) / 2;
+    let fg = if active {
+        rgba8 {
+            r: 255,
+            g: 214,
+            b: 102,
+            a: 255,
+        }
+    } else {
+        rgba8 {
+            r: 225,
+            g: 234,
+            b: 245,
+            a: 255,
+        }
+    };
+    draw_cog_icon(target, cx, cy, (radius as f32 * 0.56).max(16.0), fg);
+}
+
+fn draw_upload_button(
+    target: &mut Image<&mut [rgba8]>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    state: SubmitButtonState,
+) {
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 6,
+        x1,
+        y1 + 6,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let (bg, fg) = match state {
+        SubmitButtonState::Idle => (
+            rgba8 {
+                r: 36,
+                g: 44,
+                b: 58,
+                a: 235,
+            },
+            rgba8 {
+                r: 225,
+                g: 234,
+                b: 245,
+                a: 255,
+            },
+        ),
+        SubmitButtonState::Uploading => (
+            rgba8 {
+                r: 120,
+                g: 92,
+                b: 28,
+                a: 245,
+            },
+            rgba8 {
+                r: 255,
+                g: 232,
+                b: 140,
+                a: 255,
+            },
+        ),
+        SubmitButtonState::Success => (
+            rgba8 {
+                r: 40,
+                g: 112,
+                b: 72,
+                a: 245,
+            },
+            rgba8 {
+                r: 215,
+                g: 255,
+                b: 226,
+                a: 255,
+            },
+        ),
+        SubmitButtonState::Failed => (
+            rgba8 {
+                r: 128,
+                g: 44,
+                b: 48,
+                a: 245,
+            },
+            rgba8 {
+                r: 255,
+                g: 212,
+                b: 212,
+                a: 255,
+            },
+        ),
+    };
+    fill_rounded_rect(target, x0, y0, x1, y1, radius, bg);
+
+    let cx = (x0 + x1) / 2;
+    let cy = (y0 + y1) / 2;
+    let r = (radius as f32 * 0.42) as i32;
+    let thick = (r as f32 * 0.19).max(2.5);
+
+    // Tray along the bottom.
+    let tray_y = cy + (r * 3) / 4;
+    let tray_half_w = r;
+    let tray_lip = (r * 2) / 5;
+    draw_line(target, cx - tray_half_w, tray_y, cx + tray_half_w, tray_y, thick, fg);
+    draw_line(
+        target,
+        cx - tray_half_w,
+        tray_y - tray_lip,
+        cx - tray_half_w,
+        tray_y,
+        thick,
+        fg,
+    );
+    draw_line(
+        target,
+        cx + tray_half_w,
+        tray_y - tray_lip,
+        cx + tray_half_w,
+        tray_y,
+        thick,
+        fg,
+    );
+
+    if state == SubmitButtonState::Success {
+        // Crisp checkmark inside the tray.
+        draw_line(
+            target,
+            cx - r / 2,
+            cy,
+            cx - r / 8,
+            cy + (r * 2) / 5,
+            thick * 1.1,
+            fg,
+        );
+        draw_line(
+            target,
+            cx - r / 8,
+            cy + (r * 2) / 5,
+            cx + (r * 5) / 8,
+            cy - (r * 2) / 5,
+            thick * 1.1,
+            fg,
+        );
+    } else {
+        // Upward arrow shaft + head.
+        let shaft_top = cy - (r * 4) / 5;
+        let shaft_bottom = cy + (r * 2) / 5;
+        draw_line(target, cx, shaft_bottom, cx, shaft_top, thick, fg);
+        let head = (r * 3) / 5;
+        draw_line(target, cx, shaft_top, cx - head, shaft_top + head, thick, fg);
+        draw_line(target, cx, shaft_top, cx + head, shaft_top + head, thick, fg);
+    }
+}
+
+fn draw_line(
+    target: &mut Image<&mut [rgba8]>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    half_thick: f32,
+    color: rgba8,
+) {
+    let w = target.size.x as i32;
+    let h = target.size.y as i32;
+    let stride = target.stride as usize;
+    let pad = half_thick.ceil() as i32 + 1;
+    let min_x = x0.min(x1).saturating_sub(pad).clamp(0, w);
+    let max_x = (x0.max(x1) + pad).clamp(0, w);
+    let min_y = y0.min(y1).saturating_sub(pad).clamp(0, h);
+    let max_y = (y0.max(y1) + pad).clamp(0, h);
+    let dx = (x1 - x0) as f32;
+    let dy = (y1 - y0) as f32;
+    let len_sq = (dx * dx + dy * dy).max(1.0);
+    for y in min_y..max_y {
+        let row = y as usize * stride;
+        let py = y as f32;
+        for x in min_x..max_x {
+            let px = x as f32;
+            let t = (((px - x0 as f32) * dx + (py - y0 as f32) * dy) / len_sq).clamp(0.0, 1.0);
+            let dist = ((px - (x0 as f32 + t * dx)).powi(2)
+                + (py - (y0 as f32 + t * dy)).powi(2))
+            .sqrt();
+            let cov = (half_thick + 0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let alpha = (color.a as f32 / 255.0) * cov;
+            let inv = 1.0 - alpha;
+            let dst = &mut target.data[row + x as usize];
+            let dst_a = dst.a as f32 / 255.0;
+            let out_a = alpha + dst_a * inv;
+            if out_a > 0.0 {
+                dst.r = ((color.r as f32 * alpha + dst.r as f32 * dst_a * inv) / out_a) as u8;
+                dst.g = ((color.g as f32 * alpha + dst.g as f32 * dst_a * inv) / out_a) as u8;
+                dst.b = ((color.b as f32 * alpha + dst.b as f32 * dst_a * inv) / out_a) as u8;
+                dst.a = (out_a * 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn draw_wireframe_button(
+    target: &mut Image<&mut [rgba8]>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    active: bool,
+) {
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 6,
+        x1,
+        y1 + 6,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let bg = if active {
+        rgba8 {
+            r: 56,
+            g: 132,
+            b: 244,
+            a: 245,
+        }
+    } else {
+        rgba8 {
+            r: 36,
+            g: 44,
+            b: 58,
+            a: 235,
+        }
+    };
+    fill_rounded_rect(target, x0, y0, x1, y1, radius, bg);
+
+    // Isometric 3D wireframe cube (hexagon outline + 3 inner Y-ribs)
+    let cx = (x0 + x1) / 2;
+    let cy = (y0 + y1) / 2;
+    let r = (radius as f32 * 0.56).max(16.0);
+    let half_thick = (radius as f32 * 0.048).max(2.0);
+    let dx = (r * 0.866) as i32; // cos(30 deg)
+    let dy = (r * 0.5) as i32;   // sin(30 deg)
+    let ri = r as i32;
+
+    let top = (cx, cy - ri);
+    let top_right = (cx + dx, cy - dy);
+    let bottom_right = (cx + dx, cy + dy);
+    let bottom = (cx, cy + ri);
+    let bottom_left = (cx - dx, cy + dy);
+    let top_left = (cx - dx, cy - dy);
+    let center = (cx, cy);
+
+    let fg = rgba8 {
+        r: 235,
+        g: 242,
+        b: 250,
+        a: 255,
+    };
+    let fg_dim = rgba8 {
+        r: 185,
+        g: 205,
+        b: 230,
+        a: 200,
+    };
+
+    // Outer hexagonal silhouette
+    let outer = [
+        (top, top_right),
+        (top_right, bottom_right),
+        (bottom_right, bottom),
+        (bottom, bottom_left),
+        (bottom_left, top_left),
+        (top_left, top),
+    ];
+    for ((ax, ay), (bx, by)) in outer {
+        draw_line(target, ax, ay, bx, by, half_thick, fg);
+    }
+    // Front 3 edges meeting at center
+    for (bx, by) in [top_left, top_right, bottom] {
+        draw_line(target, center.0, center.1, bx, by, half_thick * 0.9, fg_dim);
+    }
+}
+
+fn draw_view_mode_button(
+    target: &mut Image<&mut [rgba8]>,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    mode: RenderMode,
+) {
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 6,
+        x1,
+        y1 + 6,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let bg = if mode == RenderMode::Lit {
+        rgba8 {
+            r: 36,
+            g: 44,
+            b: 58,
+            a: 235,
+        }
+    } else {
+        rgba8 {
+            r: 68,
+            g: 96,
+            b: 142,
+            a: 245,
+        }
+    };
+    fill_rounded_rect(target, x0, y0, x1, y1, radius, bg);
+
+    let cx = (x0 + x1) / 2;
+    let cy = (y0 + y1) / 2;
+    let sphere_r = (radius / 2).max(16);
+    let img_w = target.size.x as i32;
+    let img_h = target.size.y as i32;
+    let stride = target.stride as usize;
+    let r_f = sphere_r as f32;
+
+    for y in (cy - sphere_r - 1).clamp(0, img_h)..(cy + sphere_r + 2).clamp(0, img_h) {
+        let dy = (y - cy) as f32 / r_f;
+        let row = y as usize * stride;
+        for x in (cx - sphere_r - 1).clamp(0, img_w)..(cx + sphere_r + 2).clamp(0, img_w) {
+            let dx = (x - cx) as f32 / r_f;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > 1.0 {
+                continue;
+            }
+            let dz = (1.0 - dist_sq).sqrt();
+            let color = match mode {
+                RenderMode::Lit => {
+                    let diffuse = ((-0.45 * dx) + (-0.55 * dy) + (0.7 * dz)).clamp(0.15, 1.0);
+                    let spec = ((-0.35 * dx) + (-0.45 * dy) + (0.82 * dz)).max(0.0).powf(16.0);
+                    let r = (diffuse * 195.0 + spec * 60.0).clamp(0.0, 255.0) as u8;
+                    let g = (diffuse * 215.0 + spec * 40.0).clamp(0.0, 255.0) as u8;
+                    let b = (diffuse * 245.0 + spec * 10.0).clamp(0.0, 255.0) as u8;
+                    rgba8 { r, g, b, a: 255 }
+                }
+                RenderMode::Clay => {
+                    let diffuse = ((-0.45 * dx) + (-0.55 * dy) + (0.7 * dz)).clamp(0.28, 1.0);
+                    let shade = (diffuse * 215.0) as u8;
+                    rgba8 {
+                        r: shade,
+                        g: shade,
+                        b: shade.saturating_sub(8),
+                        a: 255,
+                    }
+                }
+                RenderMode::Albedo => rgba8 {
+                    r: 86,
+                    g: 196,
+                    b: 146,
+                    a: 255,
+                },
+                RenderMode::Normals => rgba8 {
+                    r: ((dx * 0.5 + 0.5) * 255.0) as u8,
+                    g: ((-dy * 0.5 + 0.5) * 255.0) as u8,
+                    b: ((dz * 0.5 + 0.5) * 255.0) as u8,
+                    a: 255,
+                },
+                RenderMode::UvGrid => {
+                    let gx = ((dx + 1.0) * 3.0).floor() as i32;
+                    let gy = ((dy + 1.0) * 3.0).floor() as i32;
+                    if (gx + gy) % 2 == 0 {
+                        rgba8 {
+                            r: 235,
+                            g: 242,
+                            b: 250,
+                            a: 255,
+                        }
+                    } else {
+                        rgba8 {
+                            r: 56,
+                            g: 86,
+                            b: 132,
+                            a: 255,
+                        }
+                    }
+                }
+                _ => rgba8 {
+                    r: 210,
+                    g: 220,
+                    b: 235,
+                    a: 255,
+                },
+            };
+            target.data[row + x as usize] = color;
+        }
+    }
+}
+
+fn draw_models_button(
+    target: &mut Image<&mut [rgba8]>,
+    mx0: i32,
+    my0: i32,
+    mx1: i32,
+    my1: i32,
+    radius: i32,
+    active: bool,
+) {
+    fill_rounded_rect(
+        target,
+        mx0,
+        my0 + 6,
+        mx1,
+        my1 + 6,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let bg = if active {
+        rgba8 {
+            r: 56,
+            g: 112,
+            b: 168,
+            a: 245,
+        }
+    } else {
+        rgba8 {
+            r: 36,
+            g: 44,
+            b: 58,
+            a: 235,
+        }
+    };
+    fill_rounded_rect(target, mx0, my0, mx1, my1, radius, bg);
+
+    let cx = (mx0 + mx1) / 2;
+    let cy = (my0 + my1) / 2;
+    let cell = (radius / 3).max(10);
+    let gap = (radius / 7).max(4);
+    let offset = (cell + gap) / 2;
+    let corner = (cell / 4).max(3);
+    let fg = rgba8 {
+        r: 235,
+        g: 242,
+        b: 250,
+        a: 255,
+    };
+    for grid_y in [-1, 1] {
+        for grid_x in [-1, 1] {
+            let cell_cx = cx + grid_x * offset;
+            let cell_cy = cy + grid_y * offset;
+            fill_rounded_rect(
+                target,
+                cell_cx - cell / 2,
+                cell_cy - cell / 2,
+                cell_cx + cell / 2,
+                cell_cy + cell / 2,
+                corner,
+                fg,
+            );
+        }
+    }
+}
+
+fn draw_bug_button(
+    target: &mut Image<&mut [rgba8]>,
+    bx0: i32,
+    by0: i32,
+    bx1: i32,
+    by1: i32,
+    radius: i32,
+    active: bool,
+) {
+    fill_rounded_rect(
+        target,
+        bx0,
+        by0 + 6,
+        bx1,
+        by1 + 6,
+        radius,
+        rgba8 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 95,
+        },
+    );
+    let bg = if active {
+        rgba8 {
+            r: 196,
+            g: 86,
+            b: 54,
+            a: 245,
+        }
+    } else {
+        rgba8 {
+            r: 36,
+            g: 44,
+            b: 58,
+            a: 235,
+        }
+    };
+    fill_rounded_rect(target, bx0, by0, bx1, by1, radius, bg);
+
+    let cx = (bx0 + bx1) / 2;
+    let cy = (by0 + by1) / 2;
+    let icon_r = (radius / 2).max(16);
+    let fg = rgba8 {
+        r: 235,
+        g: 242,
+        b: 250,
+        a: 255,
+    };
+    // Body oval
+    fill_rounded_rect(
+        target,
+        cx - icon_r / 2 - 2,
+        cy - icon_r / 2 + 4,
+        cx + icon_r / 2 + 2,
+        cy + icon_r / 2 + 8,
+        icon_r / 2,
+        fg,
+    );
+    // Head
+    fill_rounded_rect(
+        target,
+        cx - icon_r / 3,
+        cy - icon_r / 2 - icon_r / 3 + 2,
+        cx + icon_r / 3,
+        cy - icon_r / 2 + 8,
+        icon_r / 3,
+        fg,
+    );
+    // Center wing split
+    fill_rect(target, cx - 2, cy - icon_r / 2 + 6, cx + 2, cy + icon_r / 2 + 6, bg);
+    // 6 legs
+    let leg_thick = (icon_r / 8).max(3);
+    for offset_y in [-icon_r / 5, icon_r / 10, icon_r * 2 / 5] {
+        fill_rounded_rect(
+            target,
+            cx - icon_r - 2,
+            cy + offset_y - leg_thick / 2,
+            cx - icon_r / 2,
+            cy + offset_y + leg_thick / 2,
+            leg_thick / 2,
+            fg,
+        );
+        fill_rounded_rect(
+            target,
+            cx + icon_r / 2,
+            cy + offset_y - leg_thick / 2,
+            cx + icon_r + 2,
+            cy + offset_y + leg_thick / 2,
+            leg_thick / 2,
+            fg,
+        );
     }
 }
 

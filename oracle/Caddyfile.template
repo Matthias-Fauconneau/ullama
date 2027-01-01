@@ -15,12 +15,13 @@ __PUBLIC_DOMAIN__ {
 	# Allow only the minimal relay endpoints.
 	@allowed {
 		method OPTIONS
-		path /health /v1/chat/completions
+		path /health /v1/chat/completions /v1/examples /v1/examples/*
 	}
 	handle @allowed {
 		header Access-Control-Allow-Origin "*"
 		header Access-Control-Allow-Methods "GET, POST, OPTIONS"
-		header Access-Control-Allow-Headers "Content-Type"
+		header Access-Control-Allow-Headers "Content-Type, If-None-Match"
+		header Access-Control-Expose-Headers "ETag"
 		respond "" 204
 	}
 
@@ -30,6 +31,32 @@ __PUBLIC_DOMAIN__ {
 	}
 	handle @health {
 		reverse_proxy 127.0.0.1:8080 {
+			header_down -Server
+			header_down -Via
+		}
+	}
+
+	@examples {
+		method GET
+		path /v1/examples /v1/examples/*
+	}
+	handle @examples {
+		reverse_proxy 127.0.0.1:8080 {
+			header_down -Server
+			header_down -Via
+		}
+	}
+
+	@examples_submit {
+		method POST
+		path /v1/examples/submit
+	}
+	handle @examples_submit {
+		request_body {
+			max_size 512KB
+		}
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Real-IP {remote_host}
 			header_down -Server
 			header_down -Via
 		}

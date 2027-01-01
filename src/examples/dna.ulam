@@ -3,31 +3,6 @@
 // Demonstrates intertwined sugar-phosphate backbones, major/minor groove
 // asymmetry, phosphate spheres, and color-coded A-T / G-C base-pair rungs.
 
-// --- Primitives ---
-fn sphere_mesh(cx: float, cy: float, cz: float, r: float, res_u: int, res_v: int, color: Color) -> Surface {
-    gridmesh(res_u: res_u, res_v: res_v, field: fn(u: float, v: float) -> Vertex {
-        theta = u * 2.0 * pi;
-        phi = v * pi;
-        sp = sin(phi);
-        (
-            position: v3(cx + r * sp * cos(theta), cy + r * cos(phi), cz + r * sp * sin(theta)),
-            color: color,
-        )
-    })
-}
-
-fn swept_tube(curve: CubicPath, radius: float, res_u: int, color: Color) -> Surface {
-    gridmesh(res_u: res_u, res_v: 12, field: fn(u: float, v: float) -> Vertex {
-        f = eval_frame(curve, u);
-        theta = v * 2.0 * pi;
-        offset = add3(
-            scale3(f.right, cos(theta) * radius),
-            scale3(f.forward, sin(theta) * radius),
-        );
-        (position: add3(f.position, offset), color: color)
-    })
-}
-
 // --- Helical Sugar-Phosphate Backbone ---
 fn backbone_strand(phase_offset: float, r_helix: float, height: float, turns: float, color: Color) -> Surface {
     // Smooth helical ribbon tube

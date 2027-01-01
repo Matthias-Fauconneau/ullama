@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.Bundle;
@@ -50,7 +51,9 @@ public class UllamaActivity extends NativeActivity
     private static native void nativeOnImageCaptured(byte[] jpegBytes);
     private static native void nativeOnImageCancel();
     private static native void nativeOnImeHeightChanged(int heightPx);
+    private static native void nativeOnFontScaleChanged(float fontScale);
     private static native void nativeOnClipboardText(String text);
+    private static native boolean nativeOnBackPressed();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,6 +77,17 @@ public class UllamaActivity extends NativeActivity
         addContentView(hiddenInput, params);
         if (getWindow() != null && getWindow().getDecorView() != null) {
             getWindow().getDecorView().setOnApplyWindowInsetsListener(this);
+        }
+        if (getResources() != null && getResources().getConfiguration() != null) {
+            nativeOnFontScaleChanged(getResources().getConfiguration().fontScale);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig != null) {
+            nativeOnFontScaleChanged(newConfig.fontScale);
         }
     }
 
@@ -210,6 +224,14 @@ public class UllamaActivity extends NativeActivity
 
     public void launchCameraCapture() {
         enqueueAction(3, "");
+    }
+
+    @Override
+    public void onBackPressed() {
+        Log.i("ullama", "onBackPressed invoked");
+        if (!nativeOnBackPressed()) {
+            super.onBackPressed();
+        }
     }
 
     @Override

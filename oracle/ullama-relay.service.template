@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
+StateDirectory=ullama-relay
 ExecStart=/usr/bin/python3 /opt/ullama-relay/relay.py
 Environment=LISTEN_HOST=127.0.0.1
 Environment=LISTEN_PORT=8080

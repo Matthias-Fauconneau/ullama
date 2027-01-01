@@ -4,6 +4,7 @@ pub mod bundled_examples {
 pub mod gemini;
 pub mod harness;
 pub mod openrouter;
+pub mod relay_examples;
 
 #[cfg(target_os = "android")]
 mod android_app;

@@ -8,6 +8,7 @@ Android viewer and live Cranelift JIT playground for `ulam` procedural 3D models
 - **UI language:** Prefer clear icons and visual affordances over English text in the user-facing app UI.
 - **Setup UX:** Keep setup steps as minimal and non-technical as possible.
 - **Developer debugging:** English is fine for logs, status diagnostics, and developer tooling.
+- **No example-specific code:** Never add anything example-specific (hardcoded example names, patches, or workarounds) to `ullama`; fix `.ulam` examples in the `ulam` repository instead.
 
 ## Repositories
 
@@ -97,3 +98,18 @@ PHONE_HOST=192.168.178.77 ADB_TARGET=192.168.178.77:36131 ./scripts/monitor.sh
   adb shell ime set com.android.inputmethod.latin/.LatinIME
   ```
 - **CI vs local `viewer`:** `viewer/master` embeds `.spv` in `viewer/build.rs` using `ld -m` based on `CARGO_CFG_TARGET_ARCH`; `crates/shaders/build.rs` emits arch-independent `.spv` + `.iface`.
+- **`viewer::render::HeadlessRenderer` on Android debug:** `viewer/src/renderer.rs:174` enables `VK_LAYER_KHRONOS_validation` when `cfg!(debug_assertions)`, which panics with `LayerNotPresent` on Android/Waydroid. Thumbnail rendering avoids this by JIT-compiling on background threads (`spawn_thumbnail_loader`) and rendering `128×128` offscreen thumbnails on the main thread's existing `ui::Context` via `VulkanRenderer::render_offscreen` (cached under `files/thumbnails/<stem>.rgba`).
+- **Cranelift panic isolation:** One `.ulam` example can panic inside `cranelift-frontend`; `spawn_thumbnail_loader` runs 2 worker threads and wraps each compile in `std::panic::catch_unwind`, marking failed tiles red with an `×` icon (`BackgroundEvent::ThumbnailFailed`).
+- **Always use `./run-android.sh` (or `./run-android.sh --build-only`):** Raw `cargo apk build` omits `classes.dex` and the injected `UllamaDocumentsProvider` manifest entry, causing `INSTALL_FAILED_INVALID_APK: code is missing`.
+- **Oracle Cloud LM Studio relay (`oracle/`):**
+  - Live URL: `https://140.86.213.90.sslip.io` (public API exposes only `GET /health` and `POST /v1/chat/completions`, strips server/model/error details, rate-limits per-IP + global + concurrency).
+  - SSH key: `~/Downloads/ssh-key-2026-12-31.key`, user `ubuntu`. Remote files: `/opt/ullama-relay/relay.py`, `/etc/ullama-relay/env` (`0600`, holds `LMSTUDIO_UPSTREAM`, `LMSTUDIO_API_KEY`, `LMSTUDIO_MODEL`), `/etc/caddy/Caddyfile`.
+  - Calls LM Studio **`/api/v0/chat/completions`** (not `/v1/...`) with `reasoning_effort: "none"` (note: `"off"` is rejected with HTTP 400). Forwards sanitized numeric `usage` stats (`time_to_first_token`, `tokens_per_second`, `generation_time`, `reasoning_tokens`).
+  - `qwen/qwen4-35b-a3b` loaded with `context_length: 32768`. Benchmark: cold `2.8s` (`ttft=2.36s`), warm `0.76s` (`ttft=0.57s`), `~90 tok/s`, `reasoning_tokens=0`.
+- **Harness & prefix caching (`src/harness.rs`, `build.rs`):**
+  - `build.rs` auto-discovers `.ulam` examples (`ULAM_EXAMPLES_DIR`, `../iso-hex-renderer/ulam/examples`, newest `$CARGO_HOME/git/checkouts/ulam-*/*/examples`, fallback `src/examples/`) and sorts **oldest-first** (no copied files in git).
+  - Provider chain: **Oracle LM Studio relay (Qwen)** → **Gemini** (explicit `10s/45s/15s` timeouts, transport errors retryable) → **OpenRouter** → **Cloudflare Worker relay** (`ullama-relay.matthias-fauconneau.workers.dev`).
+  - Startup sends a single non-blocking warmup request using the exact shared system prefix (`build_system_prompt` with embedded examples only; local files, active script, `TODO.md`, and user prompt appear last).
+  - Replay logs: append-only JSONL at `files/logs/harness_replay.jsonl`, viewable live behind the top-right **bug icon** and accessible from Android **Files** via `UllamaDocumentsProvider` (`io.github.matthias_fauconneau.ullama.documents`).
+  - Text sizing follows Android `Configuration.fontScale` via `nativeOnFontScaleChanged`.
+  - Host tests: `cargo test --lib --offline` (19 tests).

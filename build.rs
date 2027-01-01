@@ -29,8 +29,21 @@ fn main() {
         );
     }
 
+    // Sort oldest-first (tie-break by name) so adding new examples appends at the
+    // end and preserves the shared LLM KV-cache prefix.
+    let mut sorted_examples: Vec<(std::time::SystemTime, String, PathBuf)> = examples
+        .into_iter()
+        .map(|(file_name, file_path)| {
+            let modified_time = fs::metadata(&file_path)
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (modified_time, file_name, file_path)
+        })
+        .collect();
+    sorted_examples.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
     let mut generated = String::from("pub const BUNDLED_EXAMPLES: &[(&str, &str)] = &[\n");
-    for (file_name, file_path) in &examples {
+    for (_modified_time, file_name, file_path) in &sorted_examples {
         let escaped_name = escape_rust_string(file_name);
         let escaped_path = escape_rust_string(&file_path.to_string_lossy());
         generated.push_str(&format!(

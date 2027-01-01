@@ -1,6 +1,10 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -10,11 +14,11 @@ use ui::{Commands, Context, Event, EventContext, ImageView, Result as UiResult, 
 use viewer::{LoadOptions, ViewerState, ViewerWidget, VulkanRenderer, cli, model};
 
 use crate::android_intent::{self, IncomingIntent};
-use crate::code_overlay::CodeOverlay;
+use crate::code_overlay::{CodeOverlay, SubmitButtonState};
 use crate::harness::{
     self, CapturedViewImage, ExampleLibrary, HarnessEvent, HarnessMessage,
 };
-use crate::{gemini, openrouter};
+use crate::{gemini, openrouter, relay_examples};
 
 const CUBE_GLTF: &[u8] = include_bytes!("examples/cube.gltf");
 const COMMON_ULAM: &str = include_str!("examples/common.ulam");
@@ -152,6 +156,40 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnFontScaleChanged(
+    _env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    font_scale: jni::sys::jfloat,
+) {
+    if font_scale.is_finite() && font_scale > 0.0 {
+        send_from_jni(BackgroundEvent::FontScale(font_scale));
+    }
+}
+
+static MODEL_PICKER_OPEN: AtomicBool = AtomicBool::new(false);
+static THUMBNAIL_LOADER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static THUMBNAIL_LOADER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+const VIEW_MODES: &[cli::RenderMode] = &[
+    cli::RenderMode::Lit,
+    cli::RenderMode::Clay,
+    cli::RenderMode::Albedo,
+    cli::RenderMode::Normals,
+    cli::RenderMode::UvGrid,
+];
+
+fn key_for_render_mode(mode: cli::RenderMode) -> Option<char> {
+    match mode {
+        cli::RenderMode::Lit => None,
+        cli::RenderMode::Clay => Some('k'),
+        cli::RenderMode::Albedo => Some('a'),
+        cli::RenderMode::Normals => Some('n'),
+        cli::RenderMode::UvGrid => Some('u'),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnClipboardText(
     mut env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
@@ -166,11 +204,29 @@ pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nati
     });
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_io_github_matthias_1fauconneau_ullama_UllamaActivity_nativeOnBackPressed(
+    _env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+) -> jni::sys::jboolean {
+    if MODEL_PICKER_OPEN.load(Ordering::Relaxed) {
+        return jni::sys::JNI_FALSE;
+    }
+    send_from_jni(BackgroundEvent::BackPressed);
+    jni::sys::JNI_TRUE
+}
+
 enum BackgroundEvent {
     GlbReady(PathBuf),
+    CompileProgress(f32),
     ScriptUpdated {
         source: String,
         path: PathBuf,
+    },
+    ScriptHighlighted {
+        path: PathBuf,
+        source: String,
+        spans: Vec<ulam::highlight::HighlightSpan>,
     },
     TodoUpdated {
         path: PathBuf,
@@ -180,6 +236,33 @@ enum BackgroundEvent {
         history: Vec<HarnessMessage>,
     },
     TurnFinished,
+    ReplayLogUpdated,
+    ExamplesSynced {
+        updated: Vec<String>,
+        removed: Vec<String>,
+    },
+    ExampleSubmitted {
+        ok: bool,
+        message: String,
+    },
+    ThumbnailGlbReady {
+        name: String,
+        loaded: Box<viewer::model::LoadedModel>,
+        cache_path: PathBuf,
+    },
+    ThumbnailReady {
+        name: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    ThumbnailCompiling {
+        name: String,
+    },
+    ThumbnailFailed {
+        name: String,
+        reason: String,
+    },
     ApiKeyReady(String),
     PromptText(String),
     PromptSubmit(String),
@@ -188,7 +271,9 @@ enum BackgroundEvent {
     ImageCaptured(Vec<u8>),
     ImageCancel,
     ImeHeight(i32),
+    FontScale(f32),
     ClipboardText(String),
+    BackPressed,
     Status(String),
     Error(String),
 }
@@ -205,33 +290,111 @@ fn write_embedded_files(app: &AndroidApp) -> Result<(PathBuf, PathBuf, PathBuf, 
     }
 
     let common_path = dir.join("common.ulam");
-    std::fs::write(&common_path, COMMON_ULAM)?;
+    if !common_path.exists() {
+        std::fs::write(&common_path, COMMON_ULAM)?;
+    }
 
     let dna_path = dir.join("dna.ulam");
-    std::fs::write(&dna_path, DNA_ULAM)?;
+    if !dna_path.exists() {
+        std::fs::write(&dna_path, DNA_ULAM)?;
+    }
 
     Ok((dir, cube_path, common_path, dna_path))
 }
 
-fn compile_ulam_to_glb(
-    common_path: &Path,
-    script_path: &Path,
+fn cached_glb_path(data_dir: &Path, model_name: &str) -> PathBuf {
+    let stem = Path::new(model_name)
+        .file_stem()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".to_string());
+    data_dir.join("glbs").join(format!("{stem}.glb"))
+}
+
+fn glb_hash_sidecar_path(glb_path: &Path) -> PathBuf {
+    glb_path.with_extension("glb.sha256")
+}
+
+fn resolved_modules_sha256(resolved_modules: &[(String, String)]) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for (module_name, module_source) in resolved_modules {
+        hasher.update(module_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(module_source.as_bytes());
+        hasher.update(b"\0");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn try_get_cached_glb(
+    data_dir: &Path,
+    library: &ExampleLibrary,
+    entry_name: &str,
+    entry_source: &str,
+) -> Option<PathBuf> {
+    let glb_path = cached_glb_path(data_dir, entry_name);
+    if !glb_path.is_file() {
+        return None;
+    }
+    let expected_hash = std::fs::read_to_string(glb_hash_sidecar_path(&glb_path)).ok()?;
+    let resolved_modules = library.resolve_modules_in_memory(entry_name, entry_source).ok()?;
+    let actual_hash = resolved_modules_sha256(&resolved_modules);
+    if expected_hash.trim() == actual_hash {
+        Some(glb_path)
+    } else {
+        None
+    }
+}
+
+fn compile_ulam_source_to_glb(
+    library: &ExampleLibrary,
+    entry_name: &str,
+    entry_source: &str,
     glb_path: &Path,
+) -> Result<(), String> {
+    compile_ulam_source_to_glb_with_progress(
+        library,
+        entry_name,
+        entry_source,
+        glb_path,
+        |_progress| {},
+    )
+}
+
+fn compile_ulam_source_to_glb_with_progress(
+    library: &ExampleLibrary,
+    entry_name: &str,
+    entry_source: &str,
+    glb_path: &Path,
+    mut on_progress: impl FnMut(f32),
 ) -> Result<(), String> {
     use ulam::parser::Parser as _;
 
-    let source_map = ulam::load_modules(&[common_path.to_path_buf(), script_path.to_path_buf()])?;
+    if let Some(parent) = glb_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    on_progress(0.15);
+    let resolved_modules = library.resolve_modules_in_memory(entry_name, entry_source)?;
+    let source_hash = resolved_modules_sha256(&resolved_modules);
+    let mut source_map = ulam::text::SourceMap::new();
+    for (module_name, module_source) in resolved_modules {
+        source_map.push(module_name, module_source);
+    }
+
+    on_progress(0.32);
     let (program, parse_errors) = ulam::parser().parse(source_map.combined()).into_output_errors();
     if !parse_errors.is_empty() {
-        return Err(format!("{} parse error(s) in {}", parse_errors.len(), script_path.display()));
+        return Err(format!("{} parse error(s) in {entry_name}", parse_errors.len()));
     }
     let program = program.ok_or_else(|| "parse returned no program".to_string())?;
 
+    on_progress(0.50);
     let mut env = ulam::eval::Environment::new_root();
     env.load_program(&program)
         .map_err(|err| format!("load_program failed: {err:?}"))?;
     ulam::builtins::register_std_builtins(&mut env);
 
+    on_progress(0.62);
     let main_args = match env.get("main") {
         Some(ulam::ast::span::Spanned {
             inner: ulam::eval::Value::Function { parameters, .. },
@@ -252,18 +415,68 @@ fn compile_ulam_to_glb(
         return Err(format!("expected Surface, got {}", result.type_name()));
     };
 
+    on_progress(0.88);
     let tmp_path = glb_path.with_extension("glb.tmp");
     ulam::glb::export_surface_glb_with_metadata(&tmp_path, &surface, None)
         .map_err(|err| format!("glb export failed: {err}"))?;
     std::fs::rename(&tmp_path, glb_path).map_err(|err| format!("rename failed: {err}"))?;
+    let _ = std::fs::write(glb_hash_sidecar_path(glb_path), source_hash);
+    on_progress(1.0);
     log::info!(
-        "JIT compiled {} -> {} ({} verts, {} tris)",
-        script_path.display(),
+        "JIT compiled {entry_name} -> {} ({} verts, {} tris)",
         glb_path.display(),
         surface.vertex_count(),
         surface.triangle_count()
     );
     Ok(())
+}
+
+fn compile_model_glb_sha256(library: &ExampleLibrary, model_name: &str) -> Result<String, String> {
+    use sha2::Digest as _;
+
+    let Some((resolved_name, source)) = library.load_source(model_name) else {
+        return Err(format!("missing model: {model_name}"));
+    };
+    let stem = Path::new(&resolved_name)
+        .file_stem()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dep_check".to_string());
+    let temp_glb = std::env::temp_dir().join(format!(
+        "ullama-dep-check-{}-{stem}-{}.glb",
+        std::process::id(),
+        harness::now_unix_ms()
+    ));
+
+    let compile_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile_ulam_source_to_glb(library, &resolved_name, &source, &temp_glb)
+    }));
+    let result = match compile_outcome {
+        Ok(Ok(())) => {
+            let bytes = std::fs::read(&temp_glb)
+                .map_err(|err| format!("failed to read temp GLB for {resolved_name}: {err}"))?;
+            let digest = sha2::Sha256::digest(&bytes);
+            Ok(format!("{digest:x}"))
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_panic) => Err("panic in compiler".to_string()),
+    };
+    let _ = std::fs::remove_file(&temp_glb);
+    result
+}
+
+fn compile_ulam_to_glb(
+    _common_path: &Path,
+    script_path: &Path,
+    glb_path: &Path,
+) -> Result<(), String> {
+    let entry_name = script_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model.ulam".to_string());
+    let entry_source = std::fs::read_to_string(script_path)
+        .map_err(|err| format!("failed to read {}: {err}", script_path.display()))?;
+    let library = ExampleLibrary::new(script_path.parent().map(Path::to_path_buf));
+    compile_ulam_source_to_glb(&library, &entry_name, &entry_source, glb_path)
 }
 
 fn render_glb_to_webp(glb_path: &Path) -> Result<CapturedViewImage, String> {
@@ -298,19 +511,585 @@ fn render_glb_to_webp(glb_path: &Path) -> Result<CapturedViewImage, String> {
     })
 }
 
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        format!("panic: {text}")
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        format!("panic: {text}")
+    } else {
+        "panic in compiler".to_string()
+    }
+}
+
 fn spawn_jit_compile(
-    common_path: PathBuf,
+    _common_path: PathBuf,
     script_path: PathBuf,
     glb_path: PathBuf,
     tx: mpsc::Sender<BackgroundEvent>,
     trigger: std::os::fd::OwnedFd,
 ) {
+    let _ = std::thread::Builder::new()
+        .name("jit-compile".to_string())
+        .stack_size(THUMBNAIL_WORKER_STACK_BYTES)
+        .spawn(move || {
+            let entry_name = script_path
+                .file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "model.ulam".to_string());
+            let entry_source = match std::fs::read_to_string(&script_path) {
+                Ok(text) => text,
+                Err(err) => {
+                    let _ = tx.send(BackgroundEvent::Error(format!(
+                        "failed to read {}: {err}",
+                        script_path.display()
+                    )));
+                    let _ = ui::trigger(&trigger);
+                    return;
+                }
+            };
+            let library = ExampleLibrary::new(script_path.parent().map(Path::to_path_buf));
+            let progress_tx = tx.clone();
+            let progress_trigger = trigger.try_clone().ok();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_ulam_source_to_glb_with_progress(
+                    &library,
+                    &entry_name,
+                    &entry_source,
+                    &glb_path,
+                    |progress| {
+                        let _ = progress_tx.send(BackgroundEvent::CompileProgress(progress));
+                        if let Some(ref tr) = progress_trigger {
+                            let _ = ui::trigger(tr);
+                        }
+                    },
+                )
+            }));
+            let ev = match outcome {
+                Ok(Ok(())) => BackgroundEvent::GlbReady(glb_path),
+                Ok(Err(err)) => BackgroundEvent::Error(err),
+                Err(panic_payload) => BackgroundEvent::Error(panic_payload_message(panic_payload)),
+            };
+            let _ = tx.send(ev);
+            let _ = ui::trigger(&trigger);
+        });
+}
+
+fn render_loaded_thumbnail_on_context(
+    context: &Context,
+    commands: &mut Commands,
+    thumbnail_renderer: &mut Option<VulkanRenderer>,
+    loaded: viewer::model::LoadedModel,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let renderer = match thumbnail_renderer.as_mut() {
+        Some(existing) => {
+            existing
+                .upload_model(context, commands, loaded)
+                .map_err(|err| format!("thumbnail upload failed: {err}"))?;
+            existing
+        }
+        None => {
+            let created = VulkanRenderer::new(context, commands, loaded)
+                .map_err(|err| format!("thumbnail renderer init failed: {err}"))?;
+            *thumbnail_renderer = Some(created);
+            thumbnail_renderer.as_mut().unwrap()
+        }
+    };
+
+    let Some(bounds) = renderer.model().bounds else {
+        return Err("thumbnail model has no bounds".to_string());
+    };
+    let selected_parts = renderer.model().selected_parts.clone();
+    let size = viewer::cli::RenderSize {
+        width: 256,
+        height: 256,
+    };
+    let view_angle = viewer::cli::ViewAngle::default();
+    let base_fov = viewer::camera::base_fov_from_deg(None);
+    let mut transform = viewer::camera::Transform::default();
+    let mut projection =
+        viewer::camera::Projection::Perspective(viewer::camera::PerspectiveProjection {
+            fov: base_fov,
+            ..Default::default()
+        });
+    viewer::camera::reset_projection_zoom(&mut projection, base_fov);
+    viewer::camera::frame_camera_for_rotation(
+        &bounds,
+        &mut transform,
+        &mut projection,
+        view_angle.camera_rotation(),
+        size,
+        None,
+    );
+
+    let aspect = size.width as f32 / size.height.max(1) as f32;
+    let view_mat = transform.view_matrix();
+    let view_proj = projection.matrix(aspect) * view_mat;
+    let image = renderer
+        .render_offscreen(
+            context,
+            size.width,
+            size.height,
+            viewer::cli::Msaa::Off,
+            viewer::cli::RenderMode::default(),
+            view_proj,
+            view_mat,
+            transform.translation,
+            transform.rotation,
+            None,
+            false,
+            viewer::lighting::LightingSettings::default(),
+            1.0,
+            &selected_parts,
+            false,
+            None,
+            &[],
+        )
+        .map_err(|err| format!("thumbnail render failed: {err}"))?;
+
+    if image.format != viewer::render::CaptureFormat::Rgba8UnormSrgb {
+        return Err(format!("unsupported thumbnail format: {:?}", image.format));
+    }
+    Ok((image.width(), image.height(), image.data))
+}
+
+const THUMBNAIL_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+const THUMBNAIL_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn lower_current_thread_priority() {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    unsafe {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // PRIO_PROCESS = 0, nice = +15 keeps the UI thread strictly prioritized
+        // while still allowing full background throughput when idle.
+        let _ = setpriority(0, 0, 15);
+    }
+}
+
+fn record_failed_thumbnail(
+    failed_models: &Arc<Mutex<Vec<(usize, String, String)>>>,
+    logs_dir: &Path,
+    source_bytes: usize,
+    name: &str,
+    reason: &str,
+) {
+    log::warn!("thumbnail_failed bytes={source_bytes} name={name} reason={reason}");
+    if let Ok(mut guard) = failed_models.lock() {
+        guard.retain(|(_bytes, existing_name, _reason)| existing_name != name);
+        guard.push((source_bytes, name.to_string(), reason.to_string()));
+        guard.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+        let mut content = String::new();
+        for (bytes, model_name, model_reason) in guard.iter() {
+            content.push_str(&format!("{bytes:>7}  {model_name}  {model_reason}\n"));
+        }
+        let _ = std::fs::create_dir_all(logs_dir);
+        let _ = std::fs::write(logs_dir.join("failed_thumbnails.txt"), content);
+    }
+}
+
+fn spawn_thumbnail_loader(
+    data_dir: PathBuf,
+    _common_path: PathBuf,
+    mut items: Vec<String>,
+    tx: mpsc::Sender<BackgroundEvent>,
+    trigger: std::os::fd::OwnedFd,
+) {
+    let thumb_dir = data_dir.join("thumbnails");
+    let logs_dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&thumb_dir);
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let _ = std::fs::remove_file(logs_dir.join("failed_thumbnails.txt"));
+    let library = ExampleLibrary::new(Some(data_dir.clone()));
+
+    let _ = library;
+    THUMBNAIL_LOADER_ACTIVE.store(true, Ordering::Relaxed);
+    if THUMBNAIL_LOADER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2);
+    let data_dir_for_sort = data_dir.clone();
+    std::thread::Builder::new()
+        .name("thumbnail-dispatcher".to_string())
+        .spawn(move || {
+            lower_current_thread_priority();
+            let sort_library = ExampleLibrary::new(Some(data_dir_for_sort.clone()));
+            // Prioritize models that already have a cached GLB, then sort by total resolved
+            // source size (including dependencies) so simple models pop in before complex assemblies.
+            items.sort_by_key(|name| {
+                let Some((resolved_name, source)) = sort_library.load_source(name) else {
+                    return (2u8, usize::MAX);
+                };
+                let has_glb =
+                    try_get_cached_glb(&data_dir_for_sort, &sort_library, &resolved_name, &source)
+                        .is_some();
+                let total_bytes = sort_library
+                    .resolve_modules_in_memory(&resolved_name, &source)
+                    .map(|modules| modules.iter().map(|(_m, s)| s.len()).sum())
+                    .unwrap_or_else(|_| source.len());
+                (if has_glb { 0u8 } else { 1u8 }, total_bytes)
+            });
+
+            if !THUMBNAIL_LOADER_ACTIVE.load(Ordering::Relaxed) {
+                THUMBNAIL_LOADER_RUNNING.store(false, Ordering::Release);
+                return;
+            }
+
+            let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(items)));
+            let failed_models: Arc<Mutex<Vec<(usize, String, String)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let remaining_workers = Arc::new(std::sync::atomic::AtomicUsize::new(worker_count));
+            log::info!(
+                "thumbnail loader starting with {worker_count} workers (16 MiB stack, {}s per-model timeout)",
+                THUMBNAIL_COMPILE_TIMEOUT.as_secs()
+            );
+
+            for worker_index in 0..worker_count {
+                let queue = Arc::clone(&queue);
+                let failed_models = Arc::clone(&failed_models);
+                let data_dir = data_dir.clone();
+                let thumb_dir = thumb_dir.clone();
+                let logs_dir = logs_dir.clone();
+                let tx = tx.clone();
+                let Ok(worker_trigger) = trigger.try_clone() else {
+                    if remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        THUMBNAIL_LOADER_RUNNING.store(false, Ordering::Release);
+                    }
+                    continue;
+                };
+
+                let data_dir_for_cache = data_dir.clone();
+                let remaining_workers = Arc::clone(&remaining_workers);
+                let _ = std::thread::Builder::new()
+                    .name(format!("thumbnail-worker-{worker_index}"))
+                    .stack_size(THUMBNAIL_WORKER_STACK_BYTES)
+                    .spawn(move || {
+                        lower_current_thread_priority();
+                        let library = ExampleLibrary::new(Some(data_dir));
+                        loop {
+                            if !THUMBNAIL_LOADER_ACTIVE.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let next_name = queue.lock().ok().and_then(|mut guard| guard.pop_front());
+                            let Some(name) = next_name else {
+                                break;
+                            };
+                            if name == "common.ulam" {
+                                continue;
+                            }
+
+                            let stem = Path::new(&name)
+                                .file_stem()
+                                .map(|value| value.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| name.clone());
+                            let cache_path = thumb_dir.join(format!("{stem}.rgba"));
+
+                            // Fast disk cache hit.
+                            if let Ok(bytes) = std::fs::read(&cache_path)
+                                && bytes.len() >= 8
+                            {
+                                let width = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                                let height = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                                let expected = (width as usize)
+                                    .saturating_mul(height as usize)
+                                    .saturating_mul(4);
+                                if width >= 256 && height >= 256 && bytes.len() == 8 + expected {
+                                    let _ = tx.send(BackgroundEvent::ThumbnailReady {
+                                        name,
+                                        width,
+                                        height,
+                                        rgba: bytes[8..].to_vec(),
+                                    });
+                                    let _ = ui::trigger(&worker_trigger);
+                                    continue;
+                                }
+                            }
+
+                            let Some((resolved_name, source)) = library.load_source(&name) else {
+                                let reason = "not found".to_string();
+                                record_failed_thumbnail(&failed_models, &logs_dir, 0, &name, &reason);
+                                let _ = tx.send(BackgroundEvent::ThumbnailFailed { name, reason });
+                                let _ = ui::trigger(&worker_trigger);
+                                continue;
+                            };
+                            let source_bytes = source.len();
+                            let glb_cache_path = cached_glb_path(&data_dir_for_cache, &resolved_name);
+
+                            if let Some(hit_glb) =
+                                try_get_cached_glb(&data_dir_for_cache, &library, &resolved_name, &source)
+                            {
+                                match model::load_model(&hit_glb, &LoadOptions::default()) {
+                                    Ok(loaded) => {
+                                        let _ = tx.send(BackgroundEvent::ThumbnailGlbReady {
+                                            name,
+                                            loaded: Box::new(loaded),
+                                            cache_path,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let reason = format!("thumbnail load failed: {err}");
+                                        record_failed_thumbnail(&failed_models, &logs_dir, source_bytes, &name, &reason);
+                                        let _ = tx.send(BackgroundEvent::ThumbnailFailed { name, reason });
+                                    }
+                                }
+                                let _ = ui::trigger(&worker_trigger);
+                                continue;
+                            }
+
+                            let _ = tx.send(BackgroundEvent::ThumbnailCompiling { name: name.clone() });
+                            let _ = ui::trigger(&worker_trigger);
+
+                            let (done_tx, done_rx) = mpsc::channel();
+                            let worker_library =
+                                ExampleLibrary::new(library.script_directory().map(Path::to_path_buf));
+                            let worker_name = resolved_name.clone();
+                            let worker_source = source.clone();
+                            let worker_glb = glb_cache_path.clone();
+                            let spawn_result = std::thread::Builder::new()
+                                .name(format!("thumb-eval-{worker_index}"))
+                                .stack_size(THUMBNAIL_WORKER_STACK_BYTES)
+                                .spawn(move || {
+                                    lower_current_thread_priority();
+                                    let outcome =
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                            compile_ulam_source_to_glb(
+                                                &worker_library,
+                                                &worker_name,
+                                                &worker_source,
+                                                &worker_glb,
+                                            )
+                                        }));
+                                    let _ = done_tx.send(outcome);
+                                });
+
+                            if spawn_result.is_err() {
+                                let reason = "failed to spawn compile thread".to_string();
+                                record_failed_thumbnail(&failed_models, &logs_dir, source_bytes, &name, &reason);
+                                let _ = tx.send(BackgroundEvent::ThumbnailFailed { name, reason });
+                                let _ = ui::trigger(&worker_trigger);
+                                continue;
+                            }
+
+                            match done_rx.recv_timeout(THUMBNAIL_COMPILE_TIMEOUT) {
+                                Ok(Ok(Ok(()))) => {
+                                    match model::load_model(&glb_cache_path, &LoadOptions::default()) {
+                                        Ok(loaded) => {
+                                            let _ = tx.send(BackgroundEvent::ThumbnailGlbReady {
+                                                name,
+                                                loaded: Box::new(loaded),
+                                                cache_path,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let reason = format!("thumbnail load failed: {err}");
+                                            record_failed_thumbnail(
+                                                &failed_models,
+                                                &logs_dir,
+                                                source_bytes,
+                                                &name,
+                                                &reason,
+                                            );
+                                            let _ = tx.send(BackgroundEvent::ThumbnailFailed {
+                                                name,
+                                                reason,
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(Ok(Err(err))) => {
+                                    record_failed_thumbnail(
+                                        &failed_models,
+                                        &logs_dir,
+                                        source_bytes,
+                                        &name,
+                                        &err,
+                                    );
+                                    let _ = std::fs::remove_file(&glb_cache_path);
+                                    let _ = std::fs::remove_file(glb_hash_sidecar_path(&glb_cache_path));
+                                    let _ = tx.send(BackgroundEvent::ThumbnailFailed {
+                                        name,
+                                        reason: err,
+                                    });
+                                }
+                                Ok(Err(panic_payload)) => {
+                                    let reason = panic_payload_message(panic_payload);
+                                    record_failed_thumbnail(
+                                        &failed_models,
+                                        &logs_dir,
+                                        source_bytes,
+                                        &name,
+                                        &reason,
+                                    );
+                                    let _ = std::fs::remove_file(&glb_cache_path);
+                                    let _ = std::fs::remove_file(glb_hash_sidecar_path(&glb_cache_path));
+                                    let _ = tx.send(BackgroundEvent::ThumbnailFailed { name, reason });
+                                }
+                                Err(_timeout) => {
+                                    let reason = format!(
+                                        "timeout (>{}s)",
+                                        THUMBNAIL_COMPILE_TIMEOUT.as_secs()
+                                    );
+                                    record_failed_thumbnail(
+                                        &failed_models,
+                                        &logs_dir,
+                                        source_bytes,
+                                        &name,
+                                        &reason,
+                                    );
+                                    let _ = std::fs::remove_file(&glb_cache_path);
+                                    let _ = std::fs::remove_file(glb_hash_sidecar_path(&glb_cache_path));
+                                    let _ = tx.send(BackgroundEvent::ThumbnailFailed { name, reason });
+                                }
+                            }
+                            let _ = ui::trigger(&worker_trigger);
+                        }
+                        if remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            THUMBNAIL_LOADER_RUNNING.store(false, Ordering::Release);
+                        }
+                    });
+            }
+        })
+        .ok();
+}
+
+fn spawn_examples_sync(
+    data_dir: PathBuf,
+    tx: mpsc::Sender<BackgroundEvent>,
+    trigger: std::os::fd::OwnedFd,
+) {
     std::thread::spawn(move || {
-        let ev = match compile_ulam_to_glb(&common_path, &script_path, &glb_path) {
-            Ok(()) => BackgroundEvent::GlbReady(glb_path),
-            Err(err) => BackgroundEvent::Error(err),
-        };
-        let _ = tx.send(ev);
+        match relay_examples::sync_examples(&data_dir, relay_examples::ORACLE_RELAY_BASE_URL) {
+            Ok(summary) => {
+                if summary.not_modified {
+                    log::info!("examples sync: up to date (304)");
+                } else {
+                    log::info!(
+                        "examples sync: version={} updated={} removed={}",
+                        &summary.version[..summary.version.len().min(12)],
+                        summary.updated.len(),
+                        summary.removed.len()
+                    );
+                }
+                if !summary.updated.is_empty() || !summary.removed.is_empty() {
+                    let _ = tx.send(BackgroundEvent::ExamplesSynced {
+                        updated: summary.updated,
+                        removed: summary.removed,
+                    });
+                    let _ = ui::trigger(&trigger);
+                }
+            }
+            Err(err) => {
+                log::warn!("examples sync failed: {err}");
+            }
+        }
+    });
+}
+
+fn spawn_example_submit(
+    data_dir: PathBuf,
+    script_path: PathBuf,
+    source: String,
+    tx: mpsc::Sender<BackgroundEvent>,
+    trigger: std::os::fd::OwnedFd,
+) {
+    std::thread::spawn(move || {
+        let name = script_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "model.ulam".to_string());
+        let base_sha256 = relay_examples::load_manifest_sha256(&data_dir, &name);
+        match relay_examples::submit_example(
+            relay_examples::ORACLE_RELAY_BASE_URL,
+            &name,
+            &source,
+            base_sha256.as_deref(),
+            None,
+        ) {
+            Ok(response) => {
+                log::info!(
+                    "submitted example id={} name={} kind={}",
+                    response.id,
+                    response.name,
+                    response.kind
+                );
+                let _ = tx.send(BackgroundEvent::ExampleSubmitted {
+                    ok: true,
+                    message: format!("Submitted {} ({})", response.name, response.kind),
+                });
+            }
+            Err(err) => {
+                log::warn!("example submit failed: {err}");
+                let _ = tx.send(BackgroundEvent::ExampleSubmitted {
+                    ok: false,
+                    message: format!("Submit failed: {err}"),
+                });
+            }
+        }
+        let _ = ui::trigger(&trigger);
+    });
+}
+
+fn spawn_oracle_warmup(
+    data_dir: PathBuf,
+    script_path: PathBuf,
+    tx: mpsc::Sender<BackgroundEvent>,
+    trigger: std::os::fd::OwnedFd,
+) {
+    std::thread::spawn(move || {
+        let replay_logger = harness::ReplayLogger::open(&data_dir.join("logs"), &script_path);
+        let messages = harness::build_warmup_messages();
+        replay_logger.record(serde_json::json!({
+            "event": "turn_start",
+            "script_path": script_path.to_string_lossy(),
+            "prompt": "[startup warmup]",
+            "has_image": false,
+            "source_chars": 0,
+        }));
+        replay_logger.record(serde_json::json!({
+            "event": "model_request",
+            "step": 0,
+            "provider": "oracle-relay-warmup",
+            "message_count": messages.len(),
+        }));
+        let _ = tx.send(BackgroundEvent::ReplayLogUpdated);
+        let _ = ui::trigger(&trigger);
+
+        let (result, latency_ms) = harness::measure_duration(|| {
+            openrouter::send_messages_via_oracle_relay_with_usage(&messages)
+        });
+        match result {
+            Ok((content, used_model, usage)) => {
+                log::info!(
+                    "oracle warmup ok model={used_model} latency_ms={latency_ms} usage={usage:?}"
+                );
+                replay_logger.record(serde_json::json!({
+                    "event": "model_response",
+                    "step": 0,
+                    "provider": "oracle-relay-warmup",
+                    "model": used_model,
+                    "ok": true,
+                    "latency_ms": latency_ms,
+                    "output_chars": content.len(),
+                    "usage": usage,
+                    "content": content,
+                }));
+            }
+            Err(err) => {
+                log::warn!("oracle warmup failed latency_ms={latency_ms}: {err}");
+                replay_logger.record(serde_json::json!({
+                    "event": "model_response",
+                    "step": 0,
+                    "provider": "oracle-relay-warmup",
+                    "ok": false,
+                    "latency_ms": latency_ms,
+                    "error": err,
+                }));
+            }
+        }
+        let _ = tx.send(BackgroundEvent::ReplayLogUpdated);
         let _ = ui::trigger(&trigger);
     });
 }
@@ -321,6 +1100,14 @@ struct UllamaWidget {
     common_path: PathBuf,
     script_path: PathBuf,
     viewer: ViewerWidget,
+    model_matches_script: bool,
+    render_mode: cli::RenderMode,
+    wireframe: bool,
+    show_parts: bool,
+    cached_runnable_names: Option<Vec<String>>,
+    cached_part_assemblies: Option<std::collections::HashMap<String, String>>,
+    thumbnail_renderer: Option<VulkanRenderer>,
+    pending_thumbnail_glbs: std::collections::VecDeque<(String, Box<viewer::model::LoadedModel>, PathBuf)>,
     overlay: Option<CodeOverlay>,
     bg_tx: mpsc::Sender<BackgroundEvent>,
     bg_rx: mpsc::Receiver<BackgroundEvent>,
@@ -333,6 +1120,7 @@ struct UllamaWidget {
     ime_height_px: i32,
     llm_busy: bool,
     status: String,
+    last_compile_error: Option<(String, String)>,
     open_progress: f32,
     target_open: f32,
     last_anim_time: Option<Instant>,
@@ -566,6 +1354,86 @@ impl UllamaWidget {
         false
     }
 
+    fn open_model_picker(&mut self) {
+        if self.cached_runnable_names.is_none() || self.cached_part_assemblies.is_none() {
+            let library = ExampleLibrary::new(Some(self.data_dir.clone()));
+            self.cached_runnable_names = Some(library.list_runnable_names());
+            self.cached_part_assemblies =
+                Some(library.list_part_assemblies().into_iter().collect());
+        }
+        let runnable = self.cached_runnable_names.clone().unwrap_or_default();
+        let part_assemblies = self.cached_part_assemblies.clone().unwrap_or_default();
+        let items: Vec<String> = runnable
+            .iter()
+            .filter(|name| self.show_parts || !part_assemblies.contains_key(*name))
+            .cloned()
+            .collect();
+        let active = self
+            .script_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.set_model_picker_with_parts(
+                true,
+                items,
+                part_assemblies,
+                self.show_parts,
+                active,
+            );
+        }
+        MODEL_PICKER_OPEN.store(true, Ordering::Relaxed);
+        self.open_progress = 1.0;
+        self.target_open = 1.0;
+        self.last_anim_time = None;
+        if let Ok(thumb_trigger) = self.trigger.try_clone() {
+            spawn_thumbnail_loader(
+                self.data_dir.clone(),
+                self.common_path.clone(),
+                runnable,
+                self.bg_tx.clone(),
+                thumb_trigger,
+            );
+        }
+    }
+
+    fn format_bug_view_text(&self) -> String {
+        let mut sections = Vec::new();
+        if let Some((model_name, error_message)) = &self.last_compile_error {
+            sections.push(format!(
+                "=== COMPILE ERROR ({model_name}) ===\n{error_message}"
+            ));
+        }
+        let thumb_status = self
+            .overlay
+            .as_ref()
+            .map(CodeOverlay::format_thumbnail_status)
+            .unwrap_or_default();
+        if !thumb_status.is_empty() {
+            sections.push(thumb_status);
+        }
+        let log_path = self.data_dir.join("logs/harness_replay.jsonl");
+        let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let replay_text = harness::format_replay_log_for_viewer(&raw_log, 200);
+        if !replay_text.is_empty() {
+            sections.push(replay_text);
+        }
+        sections.join("\n\n")
+    }
+
+    fn refresh_bug_view_if_open(&mut self) {
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(CodeOverlay::is_log_viewer_open)
+        {
+            let formatted = self.format_bug_view_text();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.update_log_text(formatted);
+            }
+        }
+    }
+
     fn has_api_key(&self) -> bool {
         // The Cloudflare Worker relay is always available as the zero-setup default.
         true
@@ -584,14 +1452,7 @@ impl UllamaWidget {
         self.prompt.clear();
         self.prompt_focused = false;
         android_intent::hide_prompt_keyboard(&self.android_app);
-        let initial_model = if gemini_api_key.is_some() {
-            gemini::PRIMARY_MODEL
-        } else if openrouter_api_key.is_some() {
-            openrouter::PRIMARY_MODEL
-        } else {
-            "cloudflare-relay"
-        };
-        self.status = format!("Asking {initial_model}...");
+        self.status = "Asking oracle-relay...".to_string();
 
         let tx = self.bg_tx.clone();
         let Ok(trigger) = self.trigger.try_clone() else {
@@ -637,7 +1498,10 @@ impl UllamaWidget {
                 let replay_messages = harness::messages_to_replay_json(messages);
 
                 let try_provider = |provider_name: &str,
-                                    call: &dyn Fn() -> Result<(String, String), String>|
+                                    call: &dyn Fn() -> Result<
+                    (String, String, Option<serde_json::Value>),
+                    String,
+                >|
                  -> Result<(String, String), String> {
                     replay_logger.record(serde_json::json!({
                         "event": "model_request",
@@ -646,11 +1510,13 @@ impl UllamaWidget {
                         "message_count": messages.len(),
                         "messages": replay_messages,
                     }));
+                    let _ = tx.send(BackgroundEvent::ReplayLogUpdated);
+                    let _ = ui::trigger(&trigger);
                     let (result, latency_ms) = harness::measure_duration(call);
-                    match &result {
-                        Ok((content, used_model)) => {
+                    let mapped = match result {
+                        Ok((content, used_model, usage)) => {
                             log::info!(
-                                "replay step={step} provider={provider_name} model={used_model} latency_ms={latency_ms} out_chars={}",
+                                "replay step={step} provider={provider_name} model={used_model} latency_ms={latency_ms} out_chars={} usage={usage:?}",
                                 content.len()
                             );
                             replay_logger.record(serde_json::json!({
@@ -661,8 +1527,10 @@ impl UllamaWidget {
                                 "ok": true,
                                 "latency_ms": latency_ms,
                                 "output_chars": content.len(),
+                                "usage": usage,
                                 "content": content,
                             }));
+                            Ok((content, used_model))
                         }
                         Err(err) => {
                             log::warn!(
@@ -676,56 +1544,61 @@ impl UllamaWidget {
                                 "latency_ms": latency_ms,
                                 "error": err,
                             }));
+                            Err(err)
                         }
-                    }
-                    result
+                    };
+                    let _ = tx.send(BackgroundEvent::ReplayLogUpdated);
+                    let _ = ui::trigger(&trigger);
+                    mapped
                 };
 
-                let mut result: Result<(String, String), String> =
-                    Err("no provider configured".to_string());
+                // 1. Oracle LM Studio relay (Qwen) — first choice
+                let mut result = try_provider("oracle-relay", &|| {
+                    openrouter::send_messages_via_oracle_relay_with_usage(messages)
+                });
 
-                // 1. Gemini (if user configured a key)
-                if let Some(ref key) = gemini_api_key {
-                    result = try_provider("gemini", &|| gemini::send_messages(key, messages));
+                // 2. Gemini fallback (if user configured a key)
+                if result.is_err()
+                    && let Some(ref key) = gemini_api_key
+                {
+                    let _ = tx.send(BackgroundEvent::Status(format!(
+                        "Fallback: asking {}...",
+                        gemini::PRIMARY_MODEL
+                    )));
+                    let _ = ui::trigger(&trigger);
+                    result = try_provider("gemini", &|| {
+                        gemini::send_messages_with_status(key, messages, |status_message| {
+                            let _ = tx.send(BackgroundEvent::Status(status_message));
+                            let _ = ui::trigger(&trigger);
+                        })
+                        .map(|(content, model)| (content, model, None))
+                    });
                 }
 
-                // 2. OpenRouter (if user configured a key)
+                // 3. OpenRouter fallback (if user configured a key)
                 if result.is_err()
                     && let Some(ref key) = openrouter_api_key
                 {
-                    if gemini_api_key.is_some() {
-                        let _ = tx.send(BackgroundEvent::Status(format!(
-                            "Fallback: asking {}...",
-                            openrouter::PRIMARY_MODEL
-                        )));
-                        let _ = ui::trigger(&trigger);
-                    }
+                    let _ = tx.send(BackgroundEvent::Status(format!(
+                        "Fallback: asking {}...",
+                        openrouter::PRIMARY_MODEL
+                    )));
+                    let _ = ui::trigger(&trigger);
                     result = try_provider("openrouter", &|| {
                         openrouter::send_messages(key, messages)
+                            .map(|(content, model)| (content, model, None))
                     });
                 }
 
-                // 3. Cloudflare Worker relay (fast zero-setup default)
-                if result.is_err() {
-                    if gemini_api_key.is_some() || openrouter_api_key.is_some() {
-                        let _ = tx.send(BackgroundEvent::Status(
-                            "Fallback: asking cloudflare-relay...".to_string(),
-                        ));
-                        let _ = ui::trigger(&trigger);
-                    }
-                    result = try_provider("cloudflare-relay", &|| {
-                        openrouter::send_messages_via_cloudflare_relay(messages)
-                    });
-                }
-
-                // 4. Oracle LM Studio relay (last fallback — slower local inference)
+                // 4. Cloudflare Worker relay (last resort)
                 if result.is_err() {
                     let _ = tx.send(BackgroundEvent::Status(
-                        "Fallback: asking oracle-relay...".to_string(),
+                        "Fallback: asking cloudflare-relay...".to_string(),
                     ));
                     let _ = ui::trigger(&trigger);
-                    result = try_provider("oracle-relay", &|| {
-                        openrouter::send_messages_via_oracle_relay(messages)
+                    result = try_provider("cloudflare-relay", &|| {
+                        openrouter::send_messages_via_cloudflare_relay(messages)
+                            .map(|(content, model)| (content, model, None))
                     });
                 }
 
@@ -805,6 +1678,28 @@ impl UllamaWidget {
                     }
                     let _ = ui::trigger(&trigger);
                 }
+                HarnessEvent::DependencyWritten {
+                    path,
+                    name,
+                    content,
+                } => {
+                    let write_result = std::fs::write(&path, &content);
+                    replay_logger.record(serde_json::json!({
+                        "event": "dependency_written",
+                        "name": name,
+                        "path": path.to_string_lossy(),
+                        "ok": write_result.is_ok(),
+                        "chars": content.len(),
+                    }));
+                    if let Err(err) = write_result {
+                        log::warn!("dependency write failed for {name}: {err}");
+                    } else {
+                        let _ = tx.send(BackgroundEvent::Status(format!(
+                            "Updated shared {name}"
+                        )));
+                    }
+                    let _ = ui::trigger(&trigger);
+                }
                 HarnessEvent::TodoWritten { path, content } => {
                     let write_result = std::fs::write(&path, &content);
                     replay_logger.record(serde_json::json!({
@@ -825,7 +1720,32 @@ impl UllamaWidget {
                 }
             };
 
-            let outcome = harness::run_turn(
+            let verify_dep = |working_library: &ExampleLibrary,
+                              dependency_name: &str,
+                              new_source: &str,
+                              active_script_name: &str|
+             -> Result<Vec<String>, String> {
+                let (verify_result, verify_latency_ms) = harness::measure_duration(|| {
+                    harness::verify_dependency_edit(
+                        working_library,
+                        dependency_name,
+                        new_source,
+                        active_script_name,
+                        compile_model_glb_sha256,
+                    )
+                });
+                replay_logger.record(serde_json::json!({
+                    "event": "dependency_verified",
+                    "dependency": dependency_name,
+                    "ok": verify_result.is_ok(),
+                    "latency_ms": verify_latency_ms,
+                    "dependent_count": verify_result.as_ref().ok().map(Vec::len),
+                    "error": verify_result.as_ref().err(),
+                }));
+                verify_result
+            };
+
+            let outcome = harness::run_turn_with_dep_verifier(
                 &mut history,
                 &script_path,
                 &current_source,
@@ -834,6 +1754,7 @@ impl UllamaWidget {
                 &library,
                 call_model,
                 render_view,
+                verify_dep,
                 on_event,
             );
             let total_latency_ms = turn_start.elapsed().as_millis() as u64;
@@ -890,8 +1811,40 @@ impl Widget for UllamaWidget {
         size: size,
         offset: int2,
     ) -> UiResult {
-        self.viewer
-            .paint(context, commands, target.clone(), size, offset)?;
+        if MODEL_PICKER_OPEN.load(Ordering::Relaxed)
+            && let Some((name, loaded, cache_path)) = self.pending_thumbnail_glbs.pop_front()
+        {
+            match render_loaded_thumbnail_on_context(
+                context,
+                commands,
+                &mut self.thumbnail_renderer,
+                *loaded,
+            ) {
+                Ok((width, height, rgba)) => {
+                    let mut cache_bytes = Vec::with_capacity(8 + rgba.len());
+                    cache_bytes.extend_from_slice(&width.to_le_bytes());
+                    cache_bytes.extend_from_slice(&height.to_le_bytes());
+                    cache_bytes.extend_from_slice(&rgba);
+                    let _ = std::fs::write(&cache_path, cache_bytes);
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_thumbnail(name, width, height, rgba);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("thumbnail render failed for {name}: {err}");
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_thumbnail_failed(name, err);
+                    }
+                }
+            }
+            if !self.pending_thumbnail_glbs.is_empty() {
+                let _ = ui::trigger(&self.trigger);
+            }
+        }
+        if self.model_matches_script {
+            self.viewer
+                .paint(context, commands, target.clone(), size, offset)?;
+        }
         let has_key = self.has_api_key();
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.paint(
@@ -969,16 +1922,59 @@ impl Widget for UllamaWidget {
                             let _ = w.watch(&glb_path, RecursiveMode::NonRecursive);
                         }
                         self.viewer = ViewerWidget::new(renderer, state, glb_path, rx, watcher);
+                        if let Some(key) = key_for_render_mode(self.render_mode) {
+                            let _ = self.viewer.event(
+                                context,
+                                commands,
+                                size,
+                                event_context,
+                                &Event::Key(key),
+                            );
+                        }
+                        if self.wireframe {
+                            let _ = self.viewer.event(
+                                context,
+                                commands,
+                                size,
+                                event_context,
+                                &Event::Key('w'),
+                            );
+                        }
                         if !self.llm_busy {
                             self.status.clear();
                         }
+                        self.model_matches_script = true;
+                        self.last_compile_error = None;
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_loading_model(None);
+                        }
+                        self.refresh_bug_view_if_open();
                         need_paint = true;
+                    }
+                    BackgroundEvent::CompileProgress(progress) => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_loading_progress(progress);
+                            need_paint = true;
+                        }
+                    }
+                    BackgroundEvent::ScriptHighlighted {
+                        path,
+                        source,
+                        spans,
+                    } => {
+                        if path == self.script_path
+                            && let Some(overlay) = self.overlay.as_mut()
+                        {
+                            overlay.set_source(source, spans);
+                            need_paint = true;
+                        }
                     }
                     BackgroundEvent::ScriptUpdated { source, path } => {
                         self.script_path = path;
                         let spans = ulam::highlight::highlight_to_spans(&source);
                         if let Some(overlay) = self.overlay.as_mut() {
                             overlay.set_source(source, spans);
+                            overlay.set_submit_state(SubmitButtonState::Idle);
                         }
                         need_paint = true;
                     }
@@ -996,7 +1992,90 @@ impl Widget for UllamaWidget {
                     }
                     BackgroundEvent::TurnFinished => {
                         self.llm_busy = false;
+                        self.refresh_bug_view_if_open();
                         need_paint = true;
+                    }
+                    BackgroundEvent::ReplayLogUpdated => {
+                        if self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(CodeOverlay::is_log_viewer_open)
+                        {
+                            self.refresh_bug_view_if_open();
+                            need_paint = true;
+                        }
+                    }
+                    BackgroundEvent::ExamplesSynced { updated, removed } => {
+                        let count = updated.len() + removed.len();
+                        if count > 0 && !self.llm_busy {
+                            self.status = format!(
+                                "Synced {} example{}",
+                                updated.len(),
+                                if updated.len() == 1 { "" } else { "s" }
+                            );
+                        }
+                        if self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(CodeOverlay::is_model_picker_open)
+                        {
+                            self.open_model_picker();
+                        }
+                        need_paint = true;
+                    }
+                    BackgroundEvent::ExampleSubmitted { ok, message } => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_submit_state(if ok {
+                                SubmitButtonState::Success
+                            } else {
+                                SubmitButtonState::Failed
+                            });
+                        }
+                        if !self.llm_busy {
+                            self.status = message;
+                        }
+                        need_paint = true;
+                    }
+                    BackgroundEvent::ThumbnailGlbReady {
+                        name,
+                        loaded,
+                        cache_path,
+                    } => {
+                        self.pending_thumbnail_glbs
+                            .push_back((name, loaded, cache_path));
+                        need_paint = true;
+                    }
+                    BackgroundEvent::ThumbnailReady {
+                        name,
+                        width,
+                        height,
+                        rgba,
+                    } => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_thumbnail(name, width, height, rgba);
+                            need_paint = true;
+                        }
+                        self.refresh_bug_view_if_open();
+                    }
+                    BackgroundEvent::ThumbnailCompiling { name } => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_thumbnail_compiling(name);
+                            need_paint = true;
+                        }
+                        self.refresh_bug_view_if_open();
+                    }
+                    BackgroundEvent::ThumbnailFailed { name, reason } => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_thumbnail_failed(name, reason);
+                            need_paint = true;
+                        }
+                        self.refresh_bug_view_if_open();
+                    }
+                    BackgroundEvent::FontScale(font_scale) => {
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_font_scale(font_scale);
+                            need_paint = true;
+                        }
                     }
                     BackgroundEvent::ApiKeyReady(key) => {
                         self.api_key = Some(key);
@@ -1052,14 +2131,44 @@ impl Widget for UllamaWidget {
                     BackgroundEvent::ClipboardText(text) => {
                         need_paint |= self.try_import_api_key_text(&text);
                     }
+                    BackgroundEvent::BackPressed => {
+                        log::info!("handling BackPressed");
+                        let log_open = self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(CodeOverlay::is_log_viewer_open);
+                        if log_open {
+                            if let Some(overlay) = self.overlay.as_mut() {
+                                overlay.set_log_viewer(false, String::new());
+                            }
+                            need_paint = true;
+                        } else if self.prompt_focused {
+                            self.prompt_focused = false;
+                            android_intent::hide_prompt_keyboard(&self.android_app);
+                            need_paint = true;
+                        } else {
+                            self.open_model_picker();
+                            need_paint = true;
+                        }
+                    }
                     BackgroundEvent::Status(msg) => {
                         self.status = msg;
                         need_paint = true;
                     }
                     BackgroundEvent::Error(err) => {
                         log::error!("ullama background error: {err}");
+                        let active_name = self
+                            .script_path
+                            .file_name()
+                            .map(|value| value.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "model.ulam".to_string());
+                        self.last_compile_error = Some((active_name, err.clone()));
                         self.llm_busy = false;
                         self.status = format!("ERR: {err}");
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_loading_failed(true);
+                        }
+                        self.refresh_bug_view_if_open();
                         need_paint = true;
                     }
                 }
@@ -1098,31 +2207,206 @@ impl Widget for UllamaWidget {
             state,
         } = event
         {
+            if *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_view_mode_hit(position.x, position.y)
+            {
+                let current_index = VIEW_MODES
+                    .iter()
+                    .position(|mode| *mode == self.render_mode)
+                    .unwrap_or(0);
+                let previous_mode = self.render_mode;
+                let next_mode = VIEW_MODES[(current_index + 1) % VIEW_MODES.len()];
+                self.render_mode = next_mode;
+                let key_to_send =
+                    key_for_render_mode(next_mode).or_else(|| key_for_render_mode(previous_mode));
+                if let Some(key) = key_to_send {
+                    let _ = self.viewer.event(
+                        context,
+                        commands,
+                        size,
+                        event_context,
+                        &Event::Key(key),
+                    );
+                }
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_view_mode(self.render_mode, self.wireframe);
+                }
+                return Ok(true);
+            }
+            if *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_wireframe_hit(position.x, position.y)
+            {
+                self.wireframe = !self.wireframe;
+                let _ = self.viewer.event(
+                    context,
+                    commands,
+                    size,
+                    event_context,
+                    &Event::Key('w'),
+                );
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_view_mode(self.render_mode, self.wireframe);
+                }
+                return Ok(true);
+            }
+            if *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_parts_hit(position.x, position.y)
+            {
+                self.show_parts = !self.show_parts;
+                self.open_model_picker();
+                return Ok(true);
+            }
+            if *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_models_hit(position.x, position.y)
+            {
+                let next_open = if !is_open {
+                    true
+                } else {
+                    !overlay.is_model_picker_open()
+                };
+                if next_open {
+                    self.open_model_picker();
+                } else {
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_model_picker(false, Vec::new(), String::new());
+                    }
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && let Some(selected_name) = self.overlay.as_ref().and_then(|overlay| {
+                    overlay.hit_test_model_item(size, self.open_progress, position.x, position.y)
+                })
+            {
+                if selected_name == crate::code_overlay::NEW_MODEL_ITEM {
+                    let new_path = self.data_dir.join("model.ulam");
+                    if std::fs::write(&new_path, NEW_MODEL_TEMPLATE).is_ok() {
+                        self.script_path = new_path.clone();
+                        let source = NEW_MODEL_TEMPLATE.to_string();
+                        let spans = ulam::highlight::highlight_to_spans(&source);
+                        if let Some(overlay) = self.overlay.as_mut() {
+                            overlay.set_source(source, spans);
+                            overlay.set_model_picker(false, Vec::new(), String::new());
+                        }
+                        MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                        self.scroll_y = 0;
+                        self.prompt.clear();
+                        self.status = "New model — JIT compiling starter sphere...".to_string();
+                        if let Ok(trigger_clone) = self.trigger.try_clone() {
+                            spawn_jit_compile(
+                                self.common_path.clone(),
+                                new_path.clone(),
+                                new_path.with_extension("glb"),
+                                self.bg_tx.clone(),
+                                trigger_clone,
+                            );
+                        }
+                    }
+                    return Ok(true);
+                }
+                let library = ExampleLibrary::new(Some(self.data_dir.clone()));
+                if let Some((resolved_name, source)) = library.load_source(&selected_name) {
+                    let target_path = self.data_dir.join(&resolved_name);
+                    if !target_path.exists() {
+                        let _ = std::fs::write(&target_path, &source);
+                    }
+                    self.script_path = target_path.clone();
+                    self.model_matches_script = false;
+                    self.scroll_y = 0;
+                    self.status.clear();
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_active_model_highlight(resolved_name.clone());
+                        overlay.set_model_picker(false, Vec::new(), String::new());
+                        overlay.set_loading_model(Some(resolved_name.clone()));
+                        overlay.set_submit_state(SubmitButtonState::Idle);
+                    }
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
+
+                    // Highlight code off the tap frame so the highlight + thumbnail appear immediately.
+                    if let Ok(hl_trigger) = self.trigger.try_clone() {
+                        let hl_tx = self.bg_tx.clone();
+                        let hl_path = target_path.clone();
+                        let hl_source = source.clone();
+                        std::thread::spawn(move || {
+                            let spans = ulam::highlight::highlight_to_spans(&hl_source);
+                            let _ = hl_tx.send(BackgroundEvent::ScriptHighlighted {
+                                path: hl_path,
+                                source: hl_source,
+                                spans,
+                            });
+                            let _ = ui::trigger(&hl_trigger);
+                        });
+                    }
+
+                    if let Some(cached_glb) =
+                        try_get_cached_glb(&self.data_dir, &library, &resolved_name, &source)
+                    {
+                        let _ = self.bg_tx.send(BackgroundEvent::GlbReady(cached_glb));
+                        let _ = ui::trigger(&self.trigger);
+                    } else {
+                        let output_glb = cached_glb_path(&self.data_dir, &resolved_name);
+                        if let Ok(trigger_clone) = self.trigger.try_clone() {
+                            spawn_jit_compile(
+                                self.common_path.clone(),
+                                target_path,
+                                output_glb,
+                                self.bg_tx.clone(),
+                                trigger_clone,
+                            );
+                        }
+                    }
+                }
+                return Ok(true);
+            }
             if is_open
                 && *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
-                && overlay.is_new_hit(size, self.open_progress, position.x, position.y)
+                && overlay.is_submit_hit(position.x, position.y)
             {
-                let new_path = self.data_dir.join("model.ulam");
-                if std::fs::write(&new_path, NEW_MODEL_TEMPLATE).is_ok() {
-                    self.script_path = new_path.clone();
-                    let source = NEW_MODEL_TEMPLATE.to_string();
-                    let spans = ulam::highlight::highlight_to_spans(&source);
-                    if let Some(overlay) = self.overlay.as_mut() {
-                        overlay.set_source(source, spans);
-                    }
-                    self.scroll_y = 0;
-                    self.prompt.clear();
-                    self.status = "New model — JIT compiling starter sphere...".to_string();
-                    if let Ok(trigger_clone) = self.trigger.try_clone() {
-                        spawn_jit_compile(
-                            self.common_path.clone(),
-                            new_path.clone(),
-                            new_path.with_extension("glb"),
+                if overlay.submit_state() != SubmitButtonState::Uploading {
+                    let source = overlay.source().to_string();
+                    let script_path = self.script_path.clone();
+                    if let Ok(submit_trigger) = self.trigger.try_clone() {
+                        if let Some(overlay_mut) = self.overlay.as_mut() {
+                            overlay_mut.set_submit_state(SubmitButtonState::Uploading);
+                        }
+                        self.status = "Submitting model...".to_string();
+                        spawn_example_submit(
+                            self.data_dir.clone(),
+                            script_path,
+                            source,
                             self.bg_tx.clone(),
-                            trigger_clone,
+                            submit_trigger,
                         );
                     }
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_bug_hit(position.x, position.y)
+            {
+                let next_open = !overlay.is_log_viewer_open();
+                let formatted = if next_open {
+                    self.format_bug_view_text()
+                } else {
+                    String::new()
+                };
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_log_viewer(next_open, formatted);
+                }
+                if next_open {
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
                 }
                 return Ok(true);
             }
@@ -1228,6 +2512,13 @@ impl Widget for UllamaWidget {
                 if self.target_open < 0.5 {
                     self.prompt_focused = false;
                     android_intent::hide_prompt_keyboard(&self.android_app);
+                    if let Some(overlay) = self.overlay.as_mut()
+                        && overlay.is_model_picker_open()
+                    {
+                        overlay.set_model_picker(false, Vec::new(), String::new());
+                    }
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
                 }
                 self.last_anim_time = Some(Instant::now());
                 return Ok(true);
@@ -1282,6 +2573,13 @@ impl Widget for UllamaWidget {
                     self.target_open = 0.0;
                     self.prompt_focused = false;
                     android_intent::hide_prompt_keyboard(&self.android_app);
+                    if let Some(overlay) = self.overlay.as_mut()
+                        && overlay.is_model_picker_open()
+                    {
+                        overlay.set_model_picker(false, Vec::new(), String::new());
+                    }
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
                     self.dragging_code = false;
                     self.code_swipe_start = None;
                     self.last_anim_time = Some(Instant::now());
@@ -1289,8 +2587,18 @@ impl Widget for UllamaWidget {
                 }
                 let dy = position.y - self.last_touch_y;
                 self.last_touch_y = position.y;
-                let max_scroll = self.overlay.as_ref().map_or(0, |o| o.max_scroll_y(size.y));
-                self.scroll_y = (self.scroll_y - dy).clamp(0, max_scroll);
+                if let Some(overlay) = self.overlay.as_mut()
+                    && overlay.is_model_picker_open()
+                {
+                    overlay.scroll_models(-dy, size.y);
+                } else if let Some(overlay) = self.overlay.as_mut()
+                    && overlay.is_log_viewer_open()
+                {
+                    overlay.scroll_log(-dy, size.y);
+                } else {
+                    let max_scroll = self.overlay.as_ref().map_or(0, |o| o.max_scroll_y(size.y));
+                    self.scroll_y = (self.scroll_y - dy).clamp(0, max_scroll);
+                }
                 return Ok(true);
             }
             return Ok(need_paint);
@@ -1306,7 +2614,15 @@ impl Widget for UllamaWidget {
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_filter(
+                android_logger::FilterBuilder::new()
+                    .filter_level(log::LevelFilter::Info)
+                    .filter_module("cranelift_jit", log::LevelFilter::Warn)
+                    .filter_module("cranelift_codegen", log::LevelFilter::Warn)
+                    .build(),
+            ),
     );
 
     if let Err(err) = run(app) {
@@ -1317,7 +2633,10 @@ fn android_main(app: AndroidApp) {
 fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let (data_dir, cube_path, common_path, mut script_path) = write_embedded_files(&app)?;
     let mut initial_model_path = cube_path.clone();
-    let mut initial_source = DNA_ULAM.to_string();
+    let mut initial_source = ExampleLibrary::new(Some(data_dir.clone()))
+        .load_source("dna.ulam")
+        .map(|(_name, source)| source)
+        .unwrap_or_else(|| DNA_ULAM.to_string());
     let mut should_jit_initial = true;
     let mut initial_status = "JIT compiling dna.ulam...".to_string();
 
@@ -1420,9 +2739,25 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
             script_path.clone(),
             script_path.with_extension("glb"),
             bg_tx.clone(),
-            trigger_for_bg,
+            trigger_for_bg.try_clone().expect("trigger clone failed"),
         );
     }
+
+    if let Ok(warmup_trigger) = trigger_for_bg.try_clone() {
+        spawn_oracle_warmup(
+            data_dir.clone(),
+            script_path.clone(),
+            bg_tx.clone(),
+            warmup_trigger,
+        );
+    }
+
+    if let Ok(sync_trigger) = trigger_for_bg.try_clone() {
+        spawn_examples_sync(data_dir.clone(), bg_tx.clone(), sync_trigger);
+    }
+
+    // Thumbnails only compile while the model grid is open so startup and the UI thread stay snappy.
+    let _ = trigger_for_bg;
 
     let highlighted_spans = ulam::highlight::highlight_to_spans(&initial_source);
     let overlay = Some(CodeOverlay::new(initial_source, highlighted_spans, true));
@@ -1451,6 +2786,14 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 common_path,
                 script_path,
                 viewer: viewer_widget,
+                model_matches_script: !should_jit_initial,
+                render_mode: cli::RenderMode::Lit,
+                wireframe: false,
+                show_parts: false,
+                cached_runnable_names: None,
+                cached_part_assemblies: None,
+                thumbnail_renderer: None,
+                pending_thumbnail_glbs: std::collections::VecDeque::new(),
                 overlay,
                 bg_tx,
                 bg_rx,
@@ -1463,6 +2806,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 ime_height_px: 0,
                 llm_busy: false,
                 status: initial_status,
+                last_compile_error: None,
                 open_progress: 1.0,
                 target_open: 1.0,
                 last_anim_time: None,
