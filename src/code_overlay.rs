@@ -265,6 +265,9 @@ pub struct CodeOverlay {
     log_viewer_open: bool,
     log_has_error: bool,
     log_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    log_high_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    log_model_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
+    log_model_label: &'static str,
     log_text: String,
     log_style: Vec<Attribute<Style>>,
     log_line_count: i32,
@@ -360,6 +363,9 @@ impl CodeOverlay {
             log_viewer_open: false,
             log_has_error: false,
             log_retry_rect: [0, 0, 0, 0],
+            log_high_retry_rect: [0, 0, 0, 0],
+            log_model_rect: [0, 0, 0, 0],
+            log_model_label: "Auto",
             log_text: String::new(),
             log_style: Vec::new(),
             log_line_count: 0,
@@ -1017,6 +1023,38 @@ impl CodeOverlay {
             && x <= self.log_retry_rect[2] + pad
             && y >= self.log_retry_rect[1] - pad
             && y <= self.log_retry_rect[3] + pad
+    }
+
+    pub fn is_log_high_retry_hit(&self, x: i32, y: i32) -> bool {
+        if !self.log_viewer_open
+            || !self.log_has_error
+            || self.log_high_retry_rect[2] <= self.log_high_retry_rect[0]
+        {
+            return false;
+        }
+        let pad = 20;
+        x >= self.log_high_retry_rect[0] - pad
+            && x <= self.log_high_retry_rect[2] + pad
+            && y >= self.log_high_retry_rect[1] - pad
+            && y <= self.log_high_retry_rect[3] + pad
+    }
+
+    pub fn is_log_model_hit(&self, x: i32, y: i32) -> bool {
+        if !self.log_viewer_open || self.log_model_rect[2] <= self.log_model_rect[0] {
+            return false;
+        }
+        let pad = 16;
+        x >= self.log_model_rect[0] - pad
+            && x <= self.log_model_rect[2] + pad
+            && y >= self.log_model_rect[1] - pad
+            && y <= self.log_model_rect[3] + pad
+    }
+
+    pub fn set_log_model_label(&mut self, label: &'static str) {
+        if self.log_model_label != label {
+            self.log_model_label = label;
+            self.dirty = true;
+        }
     }
 
     pub fn set_log_has_error(&mut self, has_error: bool) {
@@ -2180,27 +2218,94 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
+                let button_size = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
+                let selector_y0 = top_inset + button_size + 12;
+                let selector_h = (line_height_px + 20).clamp(48, 84);
+                let selector_y1 = selector_y0 + selector_h;
+                let selector_label = format!("Model: {}", self.log_model_label);
+                let selector_w = ((selector_label.chars().count() as i32 * approx_char_w) + 44)
+                    .clamp(180, (view_size.x as i32 - text_left - 24).max(180));
+                let selector_x0 = text_left;
+                let selector_x1 = selector_x0 + selector_w;
+                let log_top = selector_y1 + 16;
+                self.log_model_rect = [selector_x0, selector_y0, selector_x1, selector_y1];
+
                 img.commands.push(OverlayCommand::Text(QueuedText {
                     text: self.log_text.clone(),
                     style: self.log_style.clone(),
                     color: text::default_color(),
                     scale,
-                    offset_px: [text_left as f32, (top_inset + 140 - self.log_scroll_y) as f32],
+                    offset_px: [text_left as f32, (log_top + 8 - self.log_scroll_y) as f32],
                     clip_rect: [
                         handle_w as f32,
-                        (top_inset + 128) as f32,
+                        log_top as f32,
                         view_size.x as f32,
                         view_size.y as f32,
                     ],
                 }));
+
+                // Header bar above scrolled log text
+                fill_rect(
+                    &mut img.as_mut(),
+                    handle_w,
+                    0,
+                    view_size.x as i32,
+                    log_top - 4,
+                    rgba8 {
+                        r: 14,
+                        g: 18,
+                        b: 26,
+                        a: 248,
+                    },
+                );
+                fill_rounded_rect(
+                    &mut img.as_mut(),
+                    selector_x0,
+                    selector_y0,
+                    selector_x1,
+                    selector_y1,
+                    selector_h / 2,
+                    rgba8 {
+                        r: 44,
+                        g: 62,
+                        b: 92,
+                        a: 245,
+                    },
+                );
+                img.commands.push(OverlayCommand::Text(QueuedText {
+                    text: selector_label,
+                    style: Vec::new(),
+                    color: rgb {
+                        r: srgb_to_linear(220),
+                        g: srgb_to_linear(236),
+                        b: srgb_to_linear(255),
+                    },
+                    scale,
+                    offset_px: [
+                        (selector_x0 + 22) as f32,
+                        (selector_y0 + (selector_h - line_height_px) / 2) as f32,
+                    ],
+                    clip_rect: [
+                        selector_x0 as f32,
+                        selector_y0 as f32,
+                        selector_x1 as f32,
+                        selector_y1 as f32,
+                    ],
+                }));
+
                 if self.log_has_error {
                     let btn_h = (view_size.x.min(view_size.y) as i32 / 10).clamp(112, 160);
-                    let btn_w = btn_h * 2;
-                    let bx0 = (view_size.x as i32 - btn_w) / 2;
+                    let btn_w = (btn_h * 3) / 2 + 24;
+                    let gap = 24i32;
+                    let total_w = btn_w * 2 + gap;
+                    let bx0 = (view_size.x as i32 - total_w) / 2;
                     let bx1 = bx0 + btn_w;
+                    let hx0 = bx1 + gap;
+                    let hx1 = hx0 + btn_w;
                     let by1 = view_size.y as i32 - bottom_inset;
                     let by0 = (by1 - btn_h).max(0);
                     self.log_retry_rect = [bx0, by0, bx1, by1];
+                    self.log_high_retry_rect = [hx0, by0, hx1, by1];
                     fill_rounded_rect(
                         &mut img.as_mut(),
                         bx0,
@@ -2273,8 +2378,42 @@ impl CodeOverlay {
                             },
                         );
                     }
+
+                    // Higher-reasoning retry pill (purple) with "HIGH" label.
+                    fill_rounded_rect(
+                        &mut img.as_mut(),
+                        hx0,
+                        by0,
+                        hx1,
+                        by1,
+                        btn_h / 2,
+                        rgba8 {
+                            r: 126,
+                            g: 87,
+                            b: 194,
+                            a: 248,
+                        },
+                    );
+                    let hi_label = "HIGH";
+                    let hi_w = hi_label.len() as i32 * approx_char_w;
+                    img.commands.push(OverlayCommand::Text(QueuedText {
+                        text: hi_label.to_string(),
+                        style: Vec::new(),
+                        color: rgb {
+                            r: srgb_to_linear(255),
+                            g: srgb_to_linear(255),
+                            b: srgb_to_linear(255),
+                        },
+                        scale,
+                        offset_px: [
+                            ((hx0 + hx1 - hi_w) / 2) as f32,
+                            (by0 + (btn_h - line_height_px) / 2) as f32,
+                        ],
+                        clip_rect: [hx0 as f32, by0 as f32, hx1 as f32, by1 as f32],
+                    }));
                 } else {
                     self.log_retry_rect = [0, 0, 0, 0];
+                    self.log_high_retry_rect = [0, 0, 0, 0];
                 }
             } else if self.loading_model_name.is_some() && !self.loading_failed {
                 // App contract: never show a mismatched previous 3D model behind new code.

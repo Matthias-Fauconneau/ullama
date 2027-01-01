@@ -243,6 +243,36 @@ pub fn measure_duration<T>(action: impl FnOnce() -> T) -> (T, u64) {
 
 /// Formats `harness_replay.jsonl` into a concise, human-readable latency and replay view,
 /// grouping entries newest-turn-first so the latest run appears at the top of the overlay.
+/// Filters replay log JSONL entries to the full conversation for `model_stem`,
+/// including turn durations and per-step latencies, newest turn first.
+pub fn format_model_conversation_for_viewer(
+    jsonl: &str,
+    model_stem: &str,
+    max_entries: usize,
+) -> String {
+    let suffix = format!("-{model_stem}");
+    let filtered_lines: Vec<&str> = jsonl
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                return false;
+            };
+            entry
+                .get("turn_id")
+                .and_then(|value| value.as_str())
+                .is_some_and(|turn_id| turn_id.ends_with(&suffix))
+        })
+        .collect();
+    if filtered_lines.is_empty() {
+        return String::new();
+    }
+    format_replay_log_for_viewer(&filtered_lines.join("\n"), max_entries)
+}
+
 /// Filters replay log JSONL entries to errors relevant to `model_stem`, newest first.
 pub fn format_model_errors_for_viewer(jsonl: &str, model_stem: &str, max_entries: usize) -> String {
     let suffix = format!("-{model_stem}");

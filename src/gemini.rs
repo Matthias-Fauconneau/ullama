@@ -51,6 +51,35 @@ pub fn save_api_key(dir: &Path, api_key: &str) -> Result<(), String> {
 struct GenerateContentRequest {
     system_instruction: SystemInstruction,
     contents: Vec<Content>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_config: Option<GenerationConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<ThinkingConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ThinkingConfig {
+    thinking_budget: u32,
+}
+
+fn thinking_config_for_effort(effort: Option<&str>) -> Option<GenerationConfig> {
+    let budget = match effort {
+        Some("high") => 8192,
+        Some("medium") => 4096,
+        Some("low") => 1024,
+        _ => return None,
+    };
+    Some(GenerationConfig {
+        thinking_config: Some(ThinkingConfig {
+            thinking_budget: budget,
+        }),
+    })
 }
 
 #[derive(Serialize)]
@@ -126,6 +155,7 @@ pub fn edit_ulam_model(
                 inline_data: None,
             }],
         }],
+        generation_config: None,
     };
     send_with_fallback(
         "https://generativelanguage.googleapis.com/v1beta/models",
@@ -168,6 +198,7 @@ pub fn edit_ulam_model_with_image(
                 },
             ],
         }],
+        generation_config: None,
     };
     send_with_fallback(
         "https://generativelanguage.googleapis.com/v1beta/models",
@@ -208,6 +239,15 @@ pub fn send_messages(
 pub fn send_messages_with_status(
     api_key: &str,
     messages: &[crate::harness::HarnessMessage],
+    on_status: impl FnMut(String),
+) -> Result<(String, String), String> {
+    send_messages_with_options(api_key, messages, None, on_status)
+}
+
+pub fn send_messages_with_options(
+    api_key: &str,
+    messages: &[crate::harness::HarnessMessage],
+    reasoning_effort: Option<&str>,
     mut on_status: impl FnMut(String),
 ) -> Result<(String, String), String> {
     let mut system_text = String::new();
@@ -266,6 +306,7 @@ pub fn send_messages_with_status(
             parts: vec![TextPart { text: system_text }],
         },
         contents,
+        generation_config: thinking_config_for_effort(reasoning_effort),
     };
     let base_url = "https://generativelanguage.googleapis.com/v1beta/models";
     let mut last_error = String::new();

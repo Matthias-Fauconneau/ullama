@@ -399,6 +399,41 @@ pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/complet
 pub const RELAY_ENDPOINT: &str =
     "https://ullama-relay.matthias-fauconneau.workers.dev/v1/chat/completions";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ModelChoice {
+    #[default]
+    Auto,
+    Oracle,
+    Gemini,
+    OpenRouter,
+    CloudflareGemini,
+    CloudflareOpenRouter,
+}
+
+impl ModelChoice {
+    pub fn next(self) -> Self {
+        match self {
+            ModelChoice::Auto => ModelChoice::Oracle,
+            ModelChoice::Oracle => ModelChoice::Gemini,
+            ModelChoice::Gemini => ModelChoice::OpenRouter,
+            ModelChoice::OpenRouter => ModelChoice::CloudflareGemini,
+            ModelChoice::CloudflareGemini => ModelChoice::CloudflareOpenRouter,
+            ModelChoice::CloudflareOpenRouter => ModelChoice::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelChoice::Auto => "Auto",
+            ModelChoice::Oracle => "Oracle",
+            ModelChoice::Gemini => "Gemini",
+            ModelChoice::OpenRouter => "OpenRouter",
+            ModelChoice::CloudflareGemini => "CF Gemini",
+            ModelChoice::CloudflareOpenRouter => "CF OR",
+        }
+    }
+}
+
 pub fn send_messages_via_oracle_relay(
     messages: &[crate::harness::HarnessMessage],
 ) -> Result<(String, String), String> {
@@ -409,45 +444,91 @@ pub fn send_messages_via_oracle_relay(
 pub fn send_messages_via_oracle_relay_with_usage(
     messages: &[crate::harness::HarnessMessage],
 ) -> Result<(String, String, Option<serde_json::Value>), String> {
+    send_messages_via_oracle_relay_with_options(messages, None)
+}
+
+pub fn send_messages_via_oracle_relay_with_options(
+    messages: &[crate::harness::HarnessMessage],
+    reasoning_effort: Option<&str>,
+) -> Result<(String, String, Option<serde_json::Value>), String> {
     let serialized_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|message| message.to_openai_json())
         .collect();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "messages": serialized_messages,
     });
+    if let Some(effort) = reasoning_effort {
+        payload["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+    }
     send_raw_chat_completion_with_usage(ORACLE_RELAY_ENDPOINT, None, &payload, "oracle-relay")
 }
 
 pub fn send_messages_via_cloudflare_relay(
     messages: &[crate::harness::HarnessMessage],
 ) -> Result<(String, String), String> {
+    let (content, model, _usage) =
+        send_messages_via_cloudflare_relay_with_options(messages, "auto", None, None)?;
+    Ok((content, model))
+}
+
+pub fn send_messages_via_cloudflare_relay_with_options(
+    messages: &[crate::harness::HarnessMessage],
+    provider: &str,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<(String, String, Option<serde_json::Value>), String> {
     let serialized_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|message| message.to_openai_json())
         .collect();
-    let payload = serde_json::json!({
-        "model": PRIMARY_MODEL,
-        "models": FALLBACK_MODELS,
+    let mut payload = serde_json::json!({
+        "provider": provider,
         "messages": serialized_messages,
     });
-    send_raw_chat_completion(RELAY_ENDPOINT, None, &payload, "cloudflare-relay")
+    if let Some(model_name) = model {
+        payload["model"] = serde_json::Value::String(model_name.to_string());
+    } else if provider != "gemini" {
+        payload["model"] = serde_json::Value::String(PRIMARY_MODEL.to_string());
+        payload["models"] = serde_json::json!(FALLBACK_MODELS);
+    }
+    if let Some(effort) = reasoning_effort {
+        payload["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+    }
+    let label = match provider {
+        "gemini" => "cloudflare-gemini",
+        "openrouter" => "cloudflare-openrouter",
+        _ => "cloudflare-relay",
+    };
+    send_raw_chat_completion_with_usage(RELAY_ENDPOINT, None, &payload, label)
 }
 
 pub fn send_messages(
     api_key: &str,
     messages: &[crate::harness::HarnessMessage],
 ) -> Result<(String, String), String> {
+    let (content, model, _usage) = send_messages_with_options(api_key, messages, None)?;
+    Ok((content, model))
+}
+
+pub fn send_messages_with_options(
+    api_key: &str,
+    messages: &[crate::harness::HarnessMessage],
+    reasoning_effort: Option<&str>,
+) -> Result<(String, String, Option<serde_json::Value>), String> {
     let serialized_messages: Vec<serde_json::Value> = messages
         .iter()
         .map(|message| message.to_openai_json())
         .collect();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "model": PRIMARY_MODEL,
         "models": FALLBACK_MODELS,
         "messages": serialized_messages,
     });
-    send_raw_chat_completion(OPENROUTER_ENDPOINT, Some(api_key), &payload, PRIMARY_MODEL)
+    if let Some(effort) = reasoning_effort {
+        payload["reasoning"] = serde_json::json!({ "effort": effort });
+    }
+    send_raw_chat_completion_with_usage(OPENROUTER_ENDPOINT, Some(api_key), &payload, PRIMARY_MODEL)
 }
 
 fn send_raw_chat_completion(

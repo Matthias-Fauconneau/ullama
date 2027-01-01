@@ -603,7 +603,7 @@ fn compile_ulam_source_to_glb_with_progress(
     on_progress(0.50);
     let mut env = ulam::eval::Environment::new_root();
     env.load_program(&program)
-        .map_err(|err| format!("load_program failed: {err:?}"))?;
+        .map_err(|err| err.format_diagnostic(&source_map))?;
     ulam::builtins::register_std_builtins(&mut env);
 
     on_progress(0.62);
@@ -622,7 +622,7 @@ fn compile_ulam_source_to_glb_with_progress(
     };
     let result = env
         .invoke_entry("main", program.span, &main_args)
-        .map_err(|err| format!("eval failed: {err:?}"))?;
+        .map_err(|err| err.format_diagnostic(&source_map))?;
     let ulam::eval::Value::Surface(mut surface) = result else {
         return Err(format!("expected Surface, got {}", result.type_name()));
     };
@@ -1373,6 +1373,7 @@ struct UllamaWidget {
     last_llm_status: String,
     pending_model_slug: Option<String>,
     status: String,
+    model_choice: openrouter::ModelChoice,
     last_compile_error: Option<(String, String)>,
     open_progress: f32,
     target_open: f32,
@@ -1812,8 +1813,14 @@ impl UllamaWidget {
             retry_error = Some(err_detail);
         }
 
+        let conversation_log =
+            harness::format_model_conversation_for_viewer(&raw_log, &active_stem, 200);
+        if !conversation_log.is_empty() {
+            sections.push(format!("=== CONVERSATION ({active_name}) ===\n{conversation_log}"));
+        }
+
         if sections.is_empty() {
-            (format!("// No errors for {active_name}."), None)
+            (format!("// No errors or logs for {active_name}."), None)
         } else {
             (sections.join("\n\n"), retry_error)
         }
@@ -1876,6 +1883,16 @@ impl UllamaWidget {
     }
 
     fn submit_request(&mut self, prompt: String, image_jpeg: Option<Vec<u8>>) {
+        self.submit_request_with_options(prompt, image_jpeg, self.model_choice, None);
+    }
+
+    fn submit_request_with_options(
+        &mut self,
+        prompt: String,
+        image_jpeg: Option<Vec<u8>>,
+        model_choice: openrouter::ModelChoice,
+        reasoning_effort: Option<&'static str>,
+    ) {
         if self.llm_busy {
             return;
         }
@@ -2006,57 +2023,107 @@ impl UllamaWidget {
                     mapped
                 };
 
-                // 1. Oracle LM Studio relay (Qwen) — first choice
-                let mut result = try_provider("oracle-relay", &|| {
-                    openrouter::send_messages_via_oracle_relay_with_usage(messages)
-                });
-
-                // 2. Gemini fallback (if user configured a key)
-                if result.is_err()
-                    && let Some(ref key) = gemini_api_key
-                {
-                    let _ = tx.send(BackgroundEvent::Status(format!(
-                        "Fallback: asking {}...",
-                        gemini::PRIMARY_MODEL
-                    )));
-                    let _ = ui::trigger(&trigger);
-                    result = try_provider("gemini", &|| {
-                        gemini::send_messages_with_status(key, messages, |status_message| {
-                            let _ = tx.send(BackgroundEvent::Status(status_message));
-                            let _ = ui::trigger(&trigger);
-                        })
+                let call_oracle = || {
+                    try_provider("oracle-relay", &|| {
+                        openrouter::send_messages_via_oracle_relay_with_options(
+                            messages,
+                            reasoning_effort,
+                        )
+                    })
+                };
+                let call_gemini = |key: &str| {
+                    try_provider("gemini", &|| {
+                        gemini::send_messages_with_options(
+                            key,
+                            messages,
+                            reasoning_effort,
+                            |status_message| {
+                                let _ = tx.send(BackgroundEvent::Status(status_message));
+                                let _ = ui::trigger(&trigger);
+                            },
+                        )
                         .map(|(content, model)| (content, model, None))
-                    });
-                }
+                    })
+                };
+                let call_openrouter = |key: &str| {
+                    try_provider("openrouter", &|| {
+                        openrouter::send_messages_with_options(key, messages, reasoning_effort)
+                    })
+                };
+                let call_cf = |provider: &str| {
+                    let label = match provider {
+                        "gemini" => "cloudflare-gemini",
+                        "openrouter" => "cloudflare-openrouter",
+                        _ => "cloudflare-relay",
+                    };
+                    try_provider(label, &|| {
+                        openrouter::send_messages_via_cloudflare_relay_with_options(
+                            messages,
+                            provider,
+                            None,
+                            reasoning_effort,
+                        )
+                    })
+                };
 
-                // 3. OpenRouter fallback (if user configured a key)
-                if result.is_err()
-                    && let Some(ref key) = openrouter_api_key
-                {
-                    let _ = tx.send(BackgroundEvent::Status(format!(
-                        "Fallback: asking {}...",
-                        openrouter::PRIMARY_MODEL
-                    )));
-                    let _ = ui::trigger(&trigger);
-                    result = try_provider("openrouter", &|| {
-                        openrouter::send_messages(key, messages)
-                            .map(|(content, model)| (content, model, None))
-                    });
-                }
+                match model_choice {
+                    openrouter::ModelChoice::Oracle => call_oracle(),
+                    openrouter::ModelChoice::Gemini => {
+                        if let Some(ref key) = gemini_api_key {
+                            call_gemini(key)
+                        } else {
+                            call_cf("gemini")
+                        }
+                    }
+                    openrouter::ModelChoice::OpenRouter => {
+                        if let Some(ref key) = openrouter_api_key {
+                            call_openrouter(key)
+                        } else {
+                            call_cf("openrouter")
+                        }
+                    }
+                    openrouter::ModelChoice::CloudflareGemini => call_cf("gemini"),
+                    openrouter::ModelChoice::CloudflareOpenRouter => call_cf("openrouter"),
+                    openrouter::ModelChoice::Auto => {
+                        // 1. Oracle LM Studio relay (Qwen) — first choice
+                        let mut result = call_oracle();
 
-                // 4. Cloudflare Worker relay (last resort)
-                if result.is_err() {
-                    let _ = tx.send(BackgroundEvent::Status(
-                        "Fallback: asking cloudflare-relay...".to_string(),
-                    ));
-                    let _ = ui::trigger(&trigger);
-                    result = try_provider("cloudflare-relay", &|| {
-                        openrouter::send_messages_via_cloudflare_relay(messages)
-                            .map(|(content, model)| (content, model, None))
-                    });
-                }
+                        // 2. Gemini fallback (if user configured a key)
+                        if result.is_err()
+                            && let Some(ref key) = gemini_api_key
+                        {
+                            let _ = tx.send(BackgroundEvent::Status(format!(
+                                "Fallback: asking {}...",
+                                gemini::PRIMARY_MODEL
+                            )));
+                            let _ = ui::trigger(&trigger);
+                            result = call_gemini(key);
+                        }
 
-                result
+                        // 3. OpenRouter fallback (if user configured a key)
+                        if result.is_err()
+                            && let Some(ref key) = openrouter_api_key
+                        {
+                            let _ = tx.send(BackgroundEvent::Status(format!(
+                                "Fallback: asking {}...",
+                                openrouter::PRIMARY_MODEL
+                            )));
+                            let _ = ui::trigger(&trigger);
+                            result = call_openrouter(key);
+                        }
+
+                        // 4. Cloudflare Worker relay (last resort)
+                        if result.is_err() {
+                            let _ = tx.send(BackgroundEvent::Status(
+                                "Fallback: asking cloudflare-relay...".to_string(),
+                            ));
+                            let _ = ui::trigger(&trigger);
+                            result = call_cf("auto");
+                        }
+
+                        result
+                    }
+                }
             };
 
             let render_view = |latest_source: &str| -> Result<CapturedViewImage, String> {
@@ -3185,6 +3252,43 @@ impl Widget for UllamaWidget {
             }
             if is_open
                 && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_log_model_hit(position.x, position.y)
+            {
+                self.model_choice = self.model_choice.next();
+                if let Some(overlay_mut) = self.overlay.as_mut() {
+                    overlay_mut.set_log_model_label(self.model_choice.label());
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && !self.llm_busy
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_log_high_retry_hit(position.x, position.y)
+            {
+                let (_formatted, retry_error) = self.format_bug_view_text();
+                if let Some(error_detail) = retry_error {
+                    if let Some(overlay_mut) = self.overlay.as_mut() {
+                        overlay_mut.set_log_viewer(false, String::new());
+                        overlay_mut.set_log_has_error(false);
+                    }
+                    let follow_up = format!(
+                        "The previous code failed to compile/evaluate with this error:\n{error_detail}\n\n\
+                         Think step by step carefully about the ulam syntax, types, variable scopes, and geometry before editing. \
+                         Fix the root cause completely and make sure every variable and function call matches existing definitions."
+                    );
+                    self.submit_request_with_options(
+                        follow_up,
+                        None,
+                        self.model_choice,
+                        Some("high"),
+                    );
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
                 && !self.llm_busy
                 && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_log_retry_hit(position.x, position.y)
@@ -3778,6 +3882,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 last_llm_status: String::new(),
                 pending_model_slug: None,
                 status: initial_status,
+                model_choice: openrouter::ModelChoice::Auto,
                 last_compile_error: None,
                 open_progress: 1.0,
                 target_open: 1.0,

@@ -56,12 +56,24 @@ function openAiMessagesToGemini(messages) {
   return { systemInstruction, contents };
 }
 
-async function callGeminiFallback(env, messages, temperature) {
-  const model = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+function geminiThinkingBudget(reasoningEffort) {
+  if (reasoningEffort === "high") return 8192;
+  if (reasoningEffort === "medium") return 4096;
+  if (reasoningEffort === "low") return 1024;
+  return null;
+}
+
+async function callGemini(env, messages, temperature, requestedModel, reasoningEffort) {
+  const model = requestedModel || env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const { systemInstruction, contents } = openAiMessagesToGemini(messages);
+  const generationConfig = { temperature };
+  const budget = geminiThinkingBudget(reasoningEffort);
+  if (budget !== null) {
+    generationConfig.thinkingConfig = { thinkingBudget: budget };
+  }
   const body = {
     contents,
-    generationConfig: { temperature },
+    generationConfig,
   };
   if (systemInstruction) {
     body.systemInstruction = systemInstruction;
@@ -135,11 +147,18 @@ export default {
     }
 
     const temperature = typeof payload.temperature === "number" ? payload.temperature : 0.2;
-    const bodyText = JSON.stringify({
-      model: payload.model || env.OPENROUTER_MODEL || "openrouter/free",
+    const provider = typeof payload.provider === "string" ? payload.provider.toLowerCase() : "auto";
+    const reasoningEffort = typeof payload.reasoning_effort === "string" ? payload.reasoning_effort.toLowerCase() : null;
+    const requestedModel = typeof payload.model === "string" && payload.model.trim() ? payload.model.trim() : null;
+    const openRouterBody = {
+      model: requestedModel || env.OPENROUTER_MODEL || "openrouter/free",
       messages,
       temperature,
-    });
+    };
+    if (reasoningEffort && reasoningEffort !== "none") {
+      openRouterBody.reasoning = { effort: reasoningEffort };
+    }
+    const bodyText = JSON.stringify(openRouterBody);
     const maxBodyBytes = Number(env.MAX_SOURCE_CHARS || 60000) + Number(env.MAX_PROMPT_CHARS || 2000) + 16384;
     if (bodyText.length > maxBodyBytes * 8) {
       return jsonResponse({ error: "Request too large" }, 413);
@@ -147,6 +166,13 @@ export default {
 
     if (!env.OPENROUTER_API_KEY && !env.GEMINI_API_KEY) {
       return jsonResponse({ error: "No upstream API key configured" }, 500);
+    }
+
+    if (provider === "gemini") {
+      if (!env.GEMINI_API_KEY) {
+        return jsonResponse({ error: "Gemini API key not configured" }, 503);
+      }
+      return callGemini(env, messages, temperature, requestedModel, reasoningEffort);
     }
 
     if (env.OPENROUTER_API_KEY) {
@@ -161,7 +187,7 @@ export default {
           },
           body: bodyText,
         });
-        if (upstream.ok || !env.GEMINI_API_KEY) {
+        if (upstream.ok || provider === "openrouter" || !env.GEMINI_API_KEY) {
           const responseText = await upstream.text();
           return new Response(responseText, {
             status: upstream.status,
@@ -170,13 +196,16 @@ export default {
         }
         console.warn(`OpenRouter returned HTTP ${upstream.status}; falling back to Gemini`);
       } catch (err) {
-        if (!env.GEMINI_API_KEY) {
+        if (provider === "openrouter" || !env.GEMINI_API_KEY) {
           return jsonResponse({ error: `OpenRouter request failed: ${String(err)}` }, 502);
         }
         console.warn(`OpenRouter request failed (${String(err)}); falling back to Gemini`);
       }
     }
 
-    return callGeminiFallback(env, messages, temperature);
+    if (!env.GEMINI_API_KEY) {
+      return jsonResponse({ error: "No upstream API key configured" }, 500);
+    }
+    return callGemini(env, messages, temperature, null, reasoningEffort);
   },
 };
