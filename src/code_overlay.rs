@@ -249,6 +249,7 @@ pub struct CodeOverlay {
     hud_mic_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates (3D-only mode)
     hud_camera_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates (3D-only mode)
     bug_rect: [i32; 4],       // [x0, y0, x1, y1] in screen coordinates
+    builtins_rect: [i32; 4],  // [x0, y0, x1, y1] in screen coordinates
     models_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
     parts_rect: [i32; 4],     // [x0, y0, x1, y1] in screen coordinates
     view_mode_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
@@ -263,6 +264,7 @@ pub struct CodeOverlay {
     render_mode: RenderMode,
     wireframe: bool,
     log_viewer_open: bool,
+    builtin_docs_open: bool,
     log_has_error: bool,
     log_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_high_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
@@ -357,6 +359,7 @@ impl CodeOverlay {
             hud_mic_rect: [0, 0, 0, 0],
             hud_camera_rect: [0, 0, 0, 0],
             bug_rect: [0, 0, 0, 0],
+            builtins_rect: [0, 0, 0, 0],
             models_rect: [0, 0, 0, 0],
             parts_rect: [0, 0, 0, 0],
             view_mode_rect: [0, 0, 0, 0],
@@ -371,6 +374,7 @@ impl CodeOverlay {
             render_mode: RenderMode::Lit,
             wireframe: false,
             log_viewer_open: false,
+            builtin_docs_open: false,
             log_has_error: false,
             log_retry_rect: [0, 0, 0, 0],
             log_high_retry_rect: [0, 0, 0, 0],
@@ -683,6 +687,15 @@ impl CodeOverlay {
             && y <= self.bug_rect[3] + pad
     }
 
+    pub fn is_builtins_hit(&self, x: i32, y: i32) -> bool {
+        let [x0, y0, x1, y1] = self.builtins_rect;
+        x1 > x0 && x >= x0 - 20 && x <= x1 + 20 && y >= y0 - 20 && y <= y1 + 20
+    }
+
+    pub fn is_builtin_docs_open(&self) -> bool {
+        self.builtin_docs_open
+    }
+
     pub fn is_models_hit(&self, x: i32, y: i32) -> bool {
         if self.models_rect[2] <= self.models_rect[0] {
             return false;
@@ -825,6 +838,7 @@ impl CodeOverlay {
         self.show_parts = show_parts;
         if open {
             self.log_viewer_open = false;
+            self.builtin_docs_open = false;
             self.model_items = items;
             self.assembly_roots = part_assemblies.values().cloned().collect();
             self.assembly_colors = build_assembly_color_map(&self.assembly_roots);
@@ -1082,7 +1096,7 @@ impl CodeOverlay {
     }
 
     pub fn is_log_retry_hit(&self, x: i32, y: i32) -> bool {
-        if !self.log_viewer_open || !self.log_has_error || self.log_retry_rect[2] <= self.log_retry_rect[0] {
+        if !self.log_viewer_open || self.builtin_docs_open || !self.log_has_error || self.log_retry_rect[2] <= self.log_retry_rect[0] {
             return false;
         }
         let pad = 20;
@@ -1094,6 +1108,7 @@ impl CodeOverlay {
 
     pub fn is_log_high_retry_hit(&self, x: i32, y: i32) -> bool {
         if !self.log_viewer_open
+            || self.builtin_docs_open
             || !self.log_has_error
             || self.log_high_retry_rect[2] <= self.log_high_retry_rect[0]
         {
@@ -1107,7 +1122,7 @@ impl CodeOverlay {
     }
 
     pub fn is_log_model_hit(&self, x: i32, y: i32) -> bool {
-        if !self.log_viewer_open || self.log_model_rect[2] <= self.log_model_rect[0] {
+        if !self.log_viewer_open || self.builtin_docs_open || self.log_model_rect[2] <= self.log_model_rect[0] {
             return false;
         }
         let pad = 16;
@@ -1118,7 +1133,7 @@ impl CodeOverlay {
     }
 
     pub fn is_log_detail_hit(&self, x: i32, y: i32) -> bool {
-        if !self.log_viewer_open || self.log_detail_rect[2] <= self.log_detail_rect[0] {
+        if !self.log_viewer_open || self.builtin_docs_open || self.log_detail_rect[2] <= self.log_detail_rect[0] {
             return false;
         }
         let pad = 16;
@@ -1137,7 +1152,7 @@ impl CodeOverlay {
     }
 
     pub fn is_log_steps_hit(&self, x: i32, y: i32) -> bool {
-        if !self.log_viewer_open || self.log_steps_rect[2] <= self.log_steps_rect[0] {
+        if !self.log_viewer_open || self.builtin_docs_open || self.log_steps_rect[2] <= self.log_steps_rect[0] {
             return false;
         }
         let pad = 12;
@@ -1179,8 +1194,22 @@ impl CodeOverlay {
 
     pub fn set_log_viewer(&mut self, open: bool, formatted_text: String) {
         self.log_viewer_open = open;
+        self.builtin_docs_open = false;
         if open {
             self.model_picker_open = false;
+            self.update_log_text(formatted_text);
+            self.log_scroll_y = 0;
+        }
+        self.dirty = true;
+        self.hud_dirty = true;
+    }
+
+    pub fn set_builtin_docs_viewer(&mut self, open: bool, formatted_text: String) {
+        self.builtin_docs_open = open;
+        self.log_viewer_open = open;
+        if open {
+            self.model_picker_open = false;
+            self.log_has_error = false;
             self.update_log_text(formatted_text);
             self.log_scroll_y = 0;
         }
@@ -1416,6 +1445,7 @@ impl CodeOverlay {
     ) {
         let mut hud_img = OverlaySurface::new(view_size);
         self.bug_rect = [0, 0, 0, 0];
+        self.builtins_rect = [0, 0, 0, 0];
         self.models_rect = [0, 0, 0, 0];
         self.parts_rect = [0, 0, 0, 0];
         self.view_mode_rect = [0, 0, 0, 0];
@@ -1435,6 +1465,13 @@ impl CodeOverlay {
             let mut right_edge = view_size.x as i32 - 36;
             let by0 = top_inset;
             let by1 = by0 + button_size;
+
+            if self.log_viewer_open {
+                let x0 = 36;
+                let x1 = x0 + button_size;
+                self.builtins_rect = [x0, by0, x1, by1];
+                draw_builtins_button(&mut hud_img.as_mut(), x0, by0, x1, by1, button_radius, true);
+            }
 
             // Language selector pill and one-tap code overlay toggle in top-left corner.
             if !self.log_viewer_open {
@@ -2393,7 +2430,7 @@ impl CodeOverlay {
                 let selector_y0 = top_inset + button_size + 12;
                 let selector_h = (line_height_px + 20).clamp(48, 84);
                 let selector_y1 = selector_y0 + selector_h;
-                let selector_label = format!("Model: {}", self.log_model_label);
+                let selector_label = if self.builtin_docs_open { "Built-in signatures".to_string() } else { format!("Model: {}", self.log_model_label) };
                 let selector_w = ((selector_label.chars().count() as i32 * approx_char_w) + 44)
                     .clamp(180, (view_size.x as i32 - text_left - 24 - selector_h - 16).max(180));
                 let selector_x0 = text_left;
@@ -2405,10 +2442,10 @@ impl CodeOverlay {
                     .clamp(selector_h + 12, selector_h * 2);
                 let steps_x1 = detail_x0 - 10;
                 let steps_x0 = (steps_x1 - steps_w).max(selector_x1 + 8);
-                self.log_steps_rect = [steps_x0, selector_y0, steps_x1, selector_y1];
-                self.log_detail_rect = [detail_x0, selector_y0, detail_x1, selector_y1];
+                self.log_steps_rect = if self.builtin_docs_open { [0, 0, 0, 0] } else { [steps_x0, selector_y0, steps_x1, selector_y1] };
+                self.log_detail_rect = if self.builtin_docs_open { [0, 0, 0, 0] } else { [detail_x0, selector_y0, detail_x1, selector_y1] };
                 let log_top = selector_y1 + 16;
-                self.log_model_rect = [selector_x0, selector_y0, selector_x1, selector_y1];
+                self.log_model_rect = if self.builtin_docs_open { [0, 0, 0, 0] } else { [selector_x0, selector_y0, selector_x1, selector_y1] };
 
                 // Word-wrap log text to panel width.
                 let avail_w = (view_size.x as i32 - text_left - 24).max(120);
@@ -2478,13 +2515,57 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
-                // Tool roundtrip count toggle pill (cycles 4/6/8/12).
-                if steps_x1 > steps_x0 + 20 {
+                if !self.builtin_docs_open {
+                    // Tool roundtrip count toggle pill (cycles 4/6/8/12).
+                    if steps_x1 > steps_x0 + 20 {
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            steps_x0,
+                            selector_y0,
+                            steps_x1,
+                            selector_y1,
+                            selector_h / 2,
+                            rgba8 {
+                                r: 44,
+                                g: 62,
+                                b: 92,
+                                a: 245,
+                            },
+                        );
+                        let steps_len = steps_label.len();
+                        img.commands.push(OverlayCommand::Text(QueuedText {
+                            text: steps_label,
+                            style: vec![Attribute {
+                                range: 0..steps_len,
+                                attribute: Style {
+                                    color: rgb {
+                                        r: srgb_to_linear(230),
+                                        g: srgb_to_linear(242),
+                                        b: srgb_to_linear(255),
+                                    },
+                                    style: FontStyle::Normal,
+                                },
+                            }],
+                            color: text::default_color(),
+                            scale,
+                            offset_px: [
+                                (steps_x0 + 16) as f32,
+                                (selector_y0 + (selector_h - line_height_px).max(0) / 2) as f32,
+                            ],
+                            clip_rect: [
+                                steps_x0 as f32,
+                                selector_y0 as f32,
+                                steps_x1 as f32,
+                                selector_y1 as f32,
+                            ],
+                        }));
+                    }
+                    // Icon-only detail-level toggle pill (1/2/3 horizontal bars for Errors/Summary/Full).
                     fill_rounded_rect(
                         &mut img.as_mut(),
-                        steps_x0,
+                        detail_x0,
                         selector_y0,
-                        steps_x1,
+                        detail_x1,
                         selector_y1,
                         selector_h / 2,
                         rgba8 {
@@ -2494,83 +2575,41 @@ impl CodeOverlay {
                             a: 245,
                         },
                     );
-                    let steps_len = steps_label.len();
-                    img.commands.push(OverlayCommand::Text(QueuedText {
-                        text: steps_label,
-                        style: vec![Attribute {
-                            range: 0..steps_len,
-                            attribute: Style {
-                                color: rgb {
-                                    r: srgb_to_linear(230),
-                                    g: srgb_to_linear(242),
-                                    b: srgb_to_linear(255),
-                                },
-                                style: FontStyle::Normal,
-                            },
-                        }],
-                        color: text::default_color(),
-                        scale,
-                        offset_px: [
-                            (steps_x0 + 16) as f32,
-                            (selector_y0 + (selector_h - line_height_px).max(0) / 2) as f32,
-                        ],
-                        clip_rect: [
-                            steps_x0 as f32,
-                            selector_y0 as f32,
-                            steps_x1 as f32,
-                            selector_y1 as f32,
-                        ],
-                    }));
-                }
-                // Icon-only detail-level toggle pill (1/2/3 horizontal bars for Errors/Summary/Full).
-                fill_rounded_rect(
-                    &mut img.as_mut(),
-                    detail_x0,
-                    selector_y0,
-                    detail_x1,
-                    selector_y1,
-                    selector_h / 2,
-                    rgba8 {
-                        r: 44,
-                        g: 62,
-                        b: 92,
-                        a: 245,
-                    },
-                );
-                let d_cx = (detail_x0 + detail_x1) / 2;
-                let d_cy = (selector_y0 + selector_y1) / 2;
-                let bar_w_full = (selector_h / 2).max(20);
-                let bar_thick = (selector_h / 11).max(4);
-                let bar_step = (bar_thick + 5).max(8);
-                let bar_col_on = rgba8 {
-                    r: 230,
-                    g: 242,
-                    b: 255,
-                    a: 255,
-                };
-                let bar_col_off = rgba8 {
-                    r: 110,
-                    g: 128,
-                    b: 154,
-                    a: 120,
-                };
-                for idx in 0..3i32 {
-                    let y = d_cy + (idx - 1) * bar_step;
-                    let half = bar_w_full / 2 - idx * 3;
-                    let col = if (idx as u8) < self.log_detail_bars {
-                        bar_col_on
-                    } else {
-                        bar_col_off
+                    let d_cx = (detail_x0 + detail_x1) / 2;
+                    let d_cy = (selector_y0 + selector_y1) / 2;
+                    let bar_w_full = (selector_h / 2).max(20);
+                    let bar_thick = (selector_h / 11).max(4);
+                    let bar_step = (bar_thick + 5).max(8);
+                    let bar_col_on = rgba8 {
+                        r: 230,
+                        g: 242,
+                        b: 255,
+                        a: 255,
                     };
-                    fill_rounded_rect(
-                        &mut img.as_mut(),
-                        d_cx - half,
-                        y - bar_thick / 2,
-                        d_cx + half,
-                        y + bar_thick / 2,
-                        bar_thick / 2,
-                        col,
-                    );
+                    let bar_col_off = rgba8 {
+                        r: 110,
+                        g: 128,
+                        b: 154,
+                        a: 120,
+                    };
+                    for idx in 0..3i32 {
+                        let y = d_cy + (idx - 1) * bar_step;
+                        let half = bar_w_full / 2 - idx * 3;
+                        let col = if (idx as u8) < self.log_detail_bars {
+                            bar_col_on
+                        } else {
+                            bar_col_off
+                        };
+                        fill_rounded_rect(
+                            &mut img.as_mut(),
+                            d_cx - half,
+                            y - bar_thick / 2,
+                            d_cx + half,
+                            y + bar_thick / 2,
+                            bar_thick / 2,
+                            col,
+                        );
+                    }
                 }
                 img.commands.push(OverlayCommand::Text(QueuedText {
                     text: selector_label,
@@ -4697,6 +4736,45 @@ fn draw_models_button(
             );
         }
     }
+}
+
+fn draw_builtins_button(
+    target: &mut OverlaySurface,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    radius: i32,
+    active: bool,
+) {
+    fill_rounded_rect(
+        target,
+        x0,
+        y0 + 5,
+        x1,
+        y1 + 5,
+        radius,
+        rgba8 { r: 0, g: 0, b: 0, a: 95 },
+    );
+    let bg = if active {
+        rgba8 { r: 74, g: 112, b: 162, a: 245 }
+    } else {
+        rgba8 { r: 36, g: 44, b: 58, a: 235 }
+    };
+    fill_rounded_rect(target, x0, y0, x1, y1, radius, bg);
+    let font = text::default_font();
+    let px = (((x1 - x0) * 32) / 100).clamp(22, 48) as u32;
+    target.commands.push(OverlayCommand::Text(QueuedText {
+        text: "fn".to_string(),
+        style: Vec::new(),
+        color: text::default_color(),
+        scale: Ratio { num: px, div: font[0].units_per_em() as u32 },
+        offset_px: [
+            ((x0 + x1) / 2 - px as i32 / 2) as f32,
+            (y0 + (y1 - y0 - px as i32) / 2) as f32,
+        ],
+        clip_rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+    }));
 }
 
 fn draw_bug_button(

@@ -16,7 +16,7 @@ use viewer::{LoadOptions, ViewerState, ViewerWidget, VulkanRenderer, cli, model}
 use crate::android_intent::{self, IncomingIntent};
 use crate::code_overlay::{CodeOverlay, SpeechLanguage, SubmitButtonState};
 use crate::harness::{
-    self, CapturedViewImage, ExampleLibrary, HarnessEvent, HarnessMessage,
+    self, CapturedViewImage, DocDetailLevel, ExampleLibrary, HarnessEvent, HarnessMessage,
 };
 use crate::{gemini, openrouter, relay_examples};
 
@@ -3611,6 +3611,26 @@ impl Widget for UllamaWidget {
                     );
                     self.submit_request(follow_up, None);
                     self.refresh_bug_view_if_open();
+                }
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_builtins_hit(position.x, position.y)
+            {
+                let next_open = !overlay.is_builtin_docs_open();
+                let formatted = if next_open {
+                    harness::format_builtin_docs(DocDetailLevel::Signatures)
+                } else {
+                    String::new()
+                };
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.set_builtin_docs_viewer(next_open, formatted);
+                }
+                if next_open {
+                    MODEL_PICKER_OPEN.store(false, Ordering::Relaxed);
+                    THUMBNAIL_LOADER_ACTIVE.store(false, Ordering::Relaxed);
                 }
                 return Ok(true);
             }
