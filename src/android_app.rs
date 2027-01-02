@@ -2161,6 +2161,7 @@ impl UllamaWidget {
             let last_compiled_source: std::cell::RefCell<Option<String>> =
                 std::cell::RefCell::new(None);
             let step_counter = std::cell::Cell::new(0usize);
+            let compile_succeeded = std::cell::Cell::new(false);
 
             let call_model = |messages: &[HarnessMessage]| -> Result<(String, String), String> {
                 let step = step_counter.get();
@@ -2420,6 +2421,7 @@ impl UllamaWidget {
                                 },
                             )
                         });
+                    compile_succeeded.set(compile_result.is_ok());
                     replay_logger.record(serde_json::json!({
                         "event": "script_written",
                         "source_chars": new_source.len(),
@@ -2533,6 +2535,15 @@ impl UllamaWidget {
                 step_counter.get(),
                 replay_logger.path().display()
             );
+
+            // Once the model writes a script that compiles successfully, drop
+            // past error-feedback turns so they do not pollute later context.
+            if outcome.is_ok()
+                && outcome.as_ref().ok().is_some_and(|turn| turn.wrote_script)
+                && compile_succeeded.get()
+            {
+                harness::drop_error_turns(&mut history);
+            }
 
             let _ = tx.send(BackgroundEvent::ConversationUpdated {
                 script_path: script_path.clone(),

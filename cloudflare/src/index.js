@@ -142,7 +142,10 @@ export default {
     }
 
     const messages = Array.isArray(payload.messages) ? payload.messages : null;
-    if (!messages || messages.length === 0 || messages.length > 8) {
+    // Ullama keeps the system prompt plus up to MAX_HISTORY_MESSAGES (32) history
+    // entries, so allow well more than 8 turns before rejecting the request.
+    const maxMessages = Number(env.MAX_MESSAGES || 40);
+    if (!messages || messages.length === 0 || messages.length > maxMessages) {
       return jsonResponse({ error: "Invalid messages array" }, 400);
     }
 

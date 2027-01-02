@@ -1837,6 +1837,44 @@ pub fn prune_history(history: &mut Vec<HarnessMessage>) {
     }
 }
 
+/// Returns `true` if `message` is a user turn that only carries error feedback
+/// (for example a failed patch or view render). These turns are dropped from the
+/// conversation history once the model produces a compiling script, so they do
+/// not distract later rounds.
+fn is_error_turn(message: &HarnessMessage) -> bool {
+    if message.role != "user" {
+        return false;
+    }
+    let text = message.plain_text();
+    let is_error_section = |section: &str| {
+        let trimmed = section.trim();
+        trimmed.starts_with("PATCH_ULAM ERROR:")
+            || trimmed.starts_with("PATCH_DEP ERROR:")
+            || trimmed.starts_with("PATCH_DEP REJECTED:")
+            || trimmed.starts_with("VIEW ERROR:")
+            || trimmed.starts_with("ERROR:")
+    };
+    text.split("\n\n").any(is_error_section)
+}
+
+/// Removes error-feedback user turns from `history` while keeping the first
+/// message (the system prompt) at index 0. Call this after the model writes a
+/// script that compiles successfully so failed-attempt noise does not carry
+/// into later context.
+pub fn drop_error_turns(history: &mut Vec<HarnessMessage>) {
+    if history.is_empty() {
+        return;
+    }
+    let system = history.first().cloned();
+    let kept: Vec<HarnessMessage> = history
+        .iter()
+        .skip(1)
+        .filter(|message| !is_error_turn(message))
+        .cloned()
+        .collect();
+    *history = system.into_iter().chain(kept).collect();
+}
+
 /// Checks whether replacing `dependency_name`'s source with `new_source` leaves
 /// every other runnable dependent model's compiled GLB output identical.
 pub fn verify_dependency_edit(
@@ -2402,6 +2440,38 @@ view
             .parts
             .iter()
             .any(|part| matches!(part, HarnessPart::ImageDataUrl { .. })));
+    }
+
+    #[test]
+    fn drop_error_turns_removes_error_feedback_but_keeps_system_and_assistant() {
+        let mut history = vec![
+            HarnessMessage::text("system", "sys"),
+            HarnessMessage::text("user", "make a cube"),
+            HarnessMessage::text("assistant", "```ulam\nfn main(seed: int) -> Surface { cube() }\n```"),
+            HarnessMessage::text(
+                "user",
+                "PATCH_ULAM ERROR: search block not found in current script",
+            ),
+            HarnessMessage::text("user", "VIEW ERROR: glb missing"),
+            HarnessMessage::text("user", "HELP:\n# builtins...\n"),
+        ];
+        drop_error_turns(&mut history);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, "system");
+        assert_eq!(history[1].role, "user");
+        assert_eq!(history[2].role, "assistant");
+        assert_eq!(history[3].plain_text(), "HELP:\n# builtins...\n");
+    }
+
+    #[test]
+    fn drop_error_turns_keeps_everything_when_no_error_turns() {
+        let mut history = vec![
+            HarnessMessage::text("system", "sys"),
+            HarnessMessage::text("user", "make a cube"),
+            HarnessMessage::text("assistant", "ok"),
+        ];
+        drop_error_turns(&mut history);
+        assert_eq!(history.len(), 3);
     }
 
     #[test]

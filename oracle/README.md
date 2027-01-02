@@ -61,6 +61,50 @@ sudo ./oracle/setup.sh \
 | `--domain` | `PUBLIC_DOMAIN` | Optional. Custom domain pointed at the VM's public IP. Defaults to `<public-ip>.sslip.io`. |
 | `--netbird-setup-key` | `NETBIRD_SETUP_KEY` | Optional. Enrolls the VM in NetBird automatically. If omitted, run `sudo netbird up` afterward. |
 | `--netbird-management-url` | `NETBIRD_MANAGEMENT_URL` | Optional. Management URL for a self-hosted NetBird server. |
+| `--phone-ssh-key` | `PHONE_SSH_KEY` | Optional. The phone's Termux SSH public key. Installed into this worker's `~ubuntu/.ssh/authorized_keys` (and `/root/.ssh/authorized_keys`) so the phone can reach the worker over SSH. |
+| `--phone-ssh-key-file` | `PHONE_SSH_KEY_FILE` | Optional. Path to a file containing the phone's SSH public key. |
+
+### Getting the phone's public key
+
+`adb shell` runs as Android's `shell` user and cannot read Termux's app-private
+data (`/data/data/com.termux/files/...`) on a non-rooted phone, so you must copy
+the key directly from Termux:
+
+On the phone (Termux), create a key if you don't have one:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N ''
+```
+
+Pull the public key to your host over the phone's Termux sshd:
+
+```bash
+./scripts/phone-ssh-key.sh
+```
+
+Defaults to `u0_a602@Pixel-7-Pro.fritz.box:8022` (from AGENTS.md). Override with
+`PHONE_HOST`, `PHONE_SSH_PORT`, `SSH_USER` if needed.
+
+Or copy it to a file:
+
+```bash
+./scripts/phone-ssh-key.sh > ./phone_key.pub
+```
+
+Then deploy the worker with the key:
+
+```bash
+sudo ./oracle/setup.sh \
+  --lmstudio-upstream http://100.64.0.10:1234 \
+  --netbird-setup-key <YOUR_NETBIRD_SETUP_KEY> \
+  --phone-ssh-key "$(cat ./phone_key.pub)"
+```
+
+Afterward the phone can SSH into the worker as the `ubuntu` user:
+
+```bash
+ssh ubuntu@<worker-ip>
+```
 
 ---
 

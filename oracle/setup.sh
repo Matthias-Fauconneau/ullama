@@ -14,10 +14,14 @@ set -euo pipefail
 #   --domain DOMAIN                Optional. Public domain for Caddy HTTPS (defaults to <public-ip>.sslip.io)
 #   --netbird-setup-key KEY        Optional. NetBird setup key for non-interactive enrollment
 #   --netbird-management-url URL   Optional. Custom NetBird management URL for self-hosted NetBird
+#   --phone-ssh-key KEY            Optional. The phone's Termux SSH public key to install into this
+#                                  worker's authorized_keys (ubuntu + root) so the phone can SSH in.
+#   --phone-ssh-key-file PATH      Optional. Path to a file containing the phone's SSH public key.
 #   --help                         Show this help message
 #
 # Equivalent environment variables:
-#   LMSTUDIO_UPSTREAM, LMSTUDIO_API_KEY, LMSTUDIO_MODEL, PUBLIC_DOMAIN, NETBIRD_SETUP_KEY, NETBIRD_MANAGEMENT_URL
+#   LMSTUDIO_UPSTREAM, LMSTUDIO_API_KEY, LMSTUDIO_MODEL, PUBLIC_DOMAIN, NETBIRD_SETUP_KEY,
+#   NETBIRD_MANAGEMENT_URL, PHONE_SSH_KEY, PHONE_SSH_KEY_FILE
 
 script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 caddy_template_file="${script_directory}/Caddyfile.template"
@@ -37,9 +41,11 @@ lmstudio_model="${LMSTUDIO_MODEL:-}"
 public_domain="${PUBLIC_DOMAIN:-}"
 netbird_setup_key="${NETBIRD_SETUP_KEY:-}"
 netbird_management_url="${NETBIRD_MANAGEMENT_URL:-}"
+phone_ssh_key="${PHONE_SSH_KEY:-}"
+phone_ssh_key_file="${PHONE_SSH_KEY_FILE:-}"
 
 print_usage() {
-    sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -66,6 +72,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --netbird-management-url)
             netbird_management_url="${2:-}"
+            shift 2
+            ;;
+        --phone-ssh-key)
+            phone_ssh_key="${2:-}"
+            shift 2
+            ;;
+        --phone-ssh-key-file)
+            phone_ssh_key_file="${2:-}"
             shift 2
             ;;
         --help|-h)
@@ -218,6 +232,32 @@ caddy validate --config "${caddyfile_path}"
 echo "==> Enabling and starting Caddy (systemd)..."
 systemctl enable caddy
 systemctl restart caddy
+
+# Install the phone's Termux SSH public key so the phone can reach this worker
+# over SSH (e.g. to manage the relay or run commands remotely).
+# Provide the key inline with --phone-ssh-key or via --phone-ssh-key-file.
+if [[ -n "${phone_ssh_key_file:-}" ]]; then
+    if [[ ! -f "${phone_ssh_key_file}" ]]; then
+        echo "Error: phone SSH key file not found: ${phone_ssh_key_file}" >&2
+        exit 1
+    fi
+    phone_ssh_key="$(tr -d '\r\n' < "${phone_ssh_key_file}")"
+fi
+if [[ -n "${phone_ssh_key:-}" ]]; then
+    echo "==> Installing phone SSH key into authorized_keys..."
+    for user_home in /home/ubuntu /root; do
+        if [[ ! -d "${user_home}" ]] && [[ "${user_home}" != "/root" ]]; then
+            continue
+        fi
+        mkdir -p "${user_home}/.ssh"
+        chmod 700 "${user_home}/.ssh"
+        printf '%s\n' "${phone_ssh_key}" >> "${user_home}/.ssh/authorized_keys"
+        chmod 600 "${user_home}/.ssh/authorized_keys"
+        if [[ "${user_home}" == "/home/ubuntu" && -n "$(command -v chown)" ]]; then
+            chown -R ubuntu:ubuntu "${user_home}/.ssh" 2>/dev/null || true
+        fi
+    done
+fi
 
 echo ""
 echo "Done! Your minimal Ullama relay is running."
