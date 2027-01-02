@@ -35,14 +35,22 @@ relay_env_directory="/etc/ullama-relay"
 relay_env_path="${relay_env_directory}/env"
 service_unit_path="/etc/systemd/system/ullama-relay.service"
 
-lmstudio_upstream="${LMSTUDIO_UPSTREAM:-}"
-lmstudio_api_key="${LMSTUDIO_API_KEY:-}"
-lmstudio_model="${LMSTUDIO_MODEL:-}"
-public_domain="${PUBLIC_DOMAIN:-}"
-netbird_setup_key="${NETBIRD_SETUP_KEY:-}"
-netbird_management_url="${NETBIRD_MANAGEMENT_URL:-}"
-phone_ssh_key="${PHONE_SSH_KEY:-}"
-phone_ssh_key_file="${PHONE_SSH_KEY_FILE:-}"
+# Load previous values from the existing env file so a key-only (or any partial)
+# update preserves settings that aren't repeated on the command line.
+if [[ -f "${relay_env_path}" ]]; then
+    # shellcheck source=/dev/null
+    source "${relay_env_path}"
+fi
+
+# Command-line flags and environment variables override the saved file values.
+lmstudio_upstream="${LMSTUDIO_UPSTREAM:-${lmstudio_upstream:-}}"
+lmstudio_api_key="${LMSTUDIO_API_KEY:-${lmstudio_api_key:-}}"
+lmstudio_model="${LMSTUDIO_MODEL:-${lmstudio_model:-}}"
+public_domain="${PUBLIC_DOMAIN:-${public_domain:-}}"
+netbird_setup_key="${NETBIRD_SETUP_KEY:-${netbird_setup_key:-}}"
+netbird_management_url="${NETBIRD_MANAGEMENT_URL:-${netbird_management_url:-}}"
+phone_ssh_key="${PHONE_SSH_KEY:-${phone_ssh_key:-}}"
+phone_ssh_key_file="${PHONE_SSH_KEY_FILE:-${phone_ssh_key_file:-}}"
 
 print_usage() {
     sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -210,6 +218,9 @@ cat >"${relay_env_path}" <<EOF
 LMSTUDIO_UPSTREAM=${lmstudio_upstream}
 LMSTUDIO_MODEL=${lmstudio_model}
 LMSTUDIO_API_KEY=${lmstudio_api_key}
+PUBLIC_DOMAIN=${public_domain}
+NETBIRD_SETUP_KEY=${netbird_setup_key}
+NETBIRD_MANAGEMENT_URL=${netbird_management_url}
 EOF
 chmod 0600 "${relay_env_path}"
 umask 022

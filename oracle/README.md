@@ -91,14 +91,17 @@ Or copy it to a file:
 ./scripts/phone-ssh-key.sh > ./phone_key.pub
 ```
 
-Then deploy the worker with the key:
+Then deploy (or update) the worker with the key:
 
 ```bash
 sudo ./oracle/setup.sh \
-  --lmstudio-upstream http://100.64.0.10:1234 \
-  --netbird-setup-key <YOUR_NETBIRD_SETUP_KEY> \
   --phone-ssh-key "$(cat ./phone_key.pub)"
 ```
+
+The script merges with the existing `/etc/ullama-relay/env`, so you only need to pass
+`--phone-ssh-key` on subsequent runs — previously set values (`--lmstudio-upstream`,
+`--netbird-setup-key`, etc.) are preserved. On the very first run you still need to
+provide `--lmstudio-upstream` (or `LMSTUDIO_UPSTREAM`).
 
 Afterward the phone can SSH into the worker as the `ubuntu` user:
 
