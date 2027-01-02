@@ -650,13 +650,21 @@ fn compile_ulam_source_to_glb_with_progress(
                 .nth(line_number.saturating_sub(1))
                 .unwrap_or("")
                 .trim_end();
+            let conditional_hint = if crate::harness::conditional_assignment_hint(
+                source_map.combined(),
+                span.end,
+            ) {
+                "\nHint: Ulam is declarative and expression-based. `if` is an expression: make each branch end with its value, then bind the result once, e.g. `result = if condition { a } else { b };`. Do not assign to an outer variable inside an `if` branch."
+            } else {
+                ""
+            };
             if line_text.is_empty() {
                 details.push(format!(
-                    "{file_name}:{line_number}:{column_number}: {error}"
+                    "{file_name}:{line_number}:{column_number}: {error}{conditional_hint}"
                 ));
             } else {
                 details.push(format!(
-                    "{file_name}:{line_number}:{column_number}: {error}\n  {line_text}"
+                    "{file_name}:{line_number}:{column_number}: {error}\n  {line_text}{conditional_hint}"
                 ));
             }
         }

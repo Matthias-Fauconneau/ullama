@@ -1490,6 +1490,31 @@ pub fn format_module_docs(module_name: &str, source: &str, detail: DocDetailLeve
     }
 }
 
+/// Detects an imperative conditional whose branch ends with an assignment.
+pub fn conditional_assignment_hint(source: &str, error_offset: usize) -> bool {
+    let mut start = error_offset.saturating_sub(160).min(source.len());
+    let mut end = error_offset.saturating_add(320).min(source.len());
+    while !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    while !source.is_char_boundary(end) {
+        end += 1;
+    }
+    let context = &source[start..end];
+    let Some(if_start) = context.rfind("if") else {
+        return false;
+    };
+    let after_if = &context[if_start + 2..];
+    let Some(open) = after_if.find('{') else {
+        return false;
+    };
+    let Some(close) = after_if[open + 1..].find('}') else {
+        return false;
+    };
+    let branch = after_if[open + 1..open + 1 + close].trim_end();
+    branch.ends_with(';') && branch.contains('=')
+}
+
 pub fn build_system_prompt(embedded_example_names: &[String]) -> String {
     let examples_csv = embedded_example_names.join(", ");
     let builtin_index = format_builtin_docs(DocDetailLevel::Index);
@@ -1499,8 +1524,8 @@ pub fn build_system_prompt(embedded_example_names: &[String]) -> String {
         .map(|(_, content)| format_module_docs("common.ulam", content, DocDetailLevel::Index))
         .unwrap_or_default();
     format!(
-        "You are an expert in the ulam procedural 3D modeling language.\n\
-Always preserve `fn main(seed: int) -> Surface` and valid helper functions.\n\n\
+        "You are an expert in the Ulam declarative, expression-based 3D modeling language.\n\
+Always preserve `fn main(seed: int) -> Surface` and valid helper functions. Ulam is declarative, not imperative: bindings introduce values and are not reassigned. `if` is an expression, and every branch must end with the value it produces. Do not write conditional assignment such as `if condition {{ result = a; }}`; bind the result once with `result = if condition {{ a }} else {{ b }};`. Blocks may contain local bindings, but their final expression is the block value.\n\n\
 # Incremental Work\n\
 Write back to the `.ulam` file EARLY and OFTEN so the user sees live 3D progress while you explore and refine.\n\
 Prefer emitting an initial working version or a small patch right away, then inspect examples or call `view` to polish details.\n\n\
@@ -2174,6 +2199,20 @@ pub fn run_turn_with_dep_verifier_and_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crocodile_conditional_assignment_is_detected() {
+        let source = "fn main(u: float) -> float = { r = 0.8; if (u < 0.2) { r = r * (u / 0.2); } r }";
+        assert!(conditional_assignment_hint(source, source.find("if").unwrap()));
+    }
+
+    #[test]
+    fn system_prompt_explains_declarative_conditional_values() {
+        let prompt = build_system_prompt(&[]);
+        assert!(prompt.contains("Ulam is declarative, not imperative"));
+        assert!(prompt.contains("every branch must end with the value it produces"));
+        assert!(prompt.contains("result = if condition { a } else { b };"));
+    }
 
     #[test]
     fn parses_ulam_patch_todo_and_tool_commands() {
