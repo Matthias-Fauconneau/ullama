@@ -3237,20 +3237,17 @@ impl Widget for UllamaWidget {
                     self.cancel_model_rename();
                     return Ok(true);
                 }
-                '\x08' | '\x7f' => {
+                '\x08' | '\x7f' | '⌫' => {
                     let _ = self.rename_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, &Event::Key('⌫'));
                     self.rename_text = self.rename_edit.text().to_string();
+                    android_intent::sync_prompt_keyboard_text(&self.android_app, &self.rename_text);
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_rename_text(Some(self.rename_text.clone()));
                     }
                     return Ok(true);
                 }
                 _ => {
-                    let _ = self.rename_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, event);
-                    self.rename_text = self.rename_edit.text().to_string();
-                    if let Some(overlay) = self.overlay.as_mut() {
-                        overlay.set_rename_text(Some(self.rename_text.clone()));
-                    }
+                    // Android's TextWatcher handles character and composition edits.
                     return Ok(true);
                 }
             }
@@ -3268,14 +3265,14 @@ impl Widget for UllamaWidget {
                     android_intent::hide_prompt_keyboard(&self.android_app);
                     return Ok(true);
                 }
-                '\x08' | '\x7f' => {
+                '\x08' | '\x7f' | '⌫' => {
                     let _ = self.prompt_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, &Event::Key('⌫'));
                     self.prompt = self.prompt_edit.text().to_string();
+                    android_intent::sync_prompt_keyboard_text(&self.android_app, &self.prompt);
                     return Ok(true);
                 }
                 _ => {
-                    let _ = self.prompt_edit.event(size, ui::vector::xy { x: 0, y: 0 }, event_context, event);
-                    self.prompt = self.prompt_edit.text().to_string();
+                    // Android's TextWatcher handles character and composition edits.
                     return Ok(true);
                 }
             }

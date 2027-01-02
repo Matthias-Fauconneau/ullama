@@ -272,6 +272,23 @@ pub fn show_prompt_keyboard(app: &AndroidApp, initial_text: &str) {
     });
 }
 
+pub fn sync_prompt_keyboard_text(app: &AndroidApp, text: &str) {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr();
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
+        let jtext = env.new_string(text)?;
+        let _ = env.call_method(
+            &activity,
+            jni_str!("syncPromptKeyboardText"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&jtext)],
+        )?;
+        let _ = activity.into_raw();
+        Ok(())
+    });
+}
+
 pub fn hide_prompt_keyboard(app: &AndroidApp) {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr();

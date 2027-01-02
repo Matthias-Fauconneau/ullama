@@ -323,6 +323,21 @@ public class UllamaActivity extends NativeActivity
         enqueueAction(1, initialText);
     }
 
+    public void syncPromptKeyboardText(String text) {
+        Runnable update = () -> {
+            if (hiddenInput == null) return;
+            updatingText = true;
+            hiddenInput.setText(text != null ? text : "");
+            hiddenInput.setSelection(hiddenInput.length());
+            updatingText = false;
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            update.run();
+        } else {
+            runOnUiThread(update);
+        }
+    }
+
     public void hidePromptKeyboard() {
         enqueueAction(0, "");
     }
