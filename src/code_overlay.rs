@@ -250,6 +250,7 @@ pub struct CodeOverlay {
     hud_camera_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates (3D-only mode)
     bug_rect: [i32; 4],       // [x0, y0, x1, y1] in screen coordinates
     builtins_rect: [i32; 4],  // [x0, y0, x1, y1] in screen coordinates
+    builtin_search_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     models_rect: [i32; 4],    // [x0, y0, x1, y1] in screen coordinates
     parts_rect: [i32; 4],     // [x0, y0, x1, y1] in screen coordinates
     view_mode_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
@@ -265,6 +266,9 @@ pub struct CodeOverlay {
     wireframe: bool,
     log_viewer_open: bool,
     builtin_docs_open: bool,
+    builtin_docs_text: String,
+    builtin_search_text: String,
+    builtin_raw_styles: Vec<Attribute<Style>>,
     log_has_error: bool,
     log_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
     log_high_retry_rect: [i32; 4], // [x0, y0, x1, y1] in screen coordinates
@@ -360,6 +364,7 @@ impl CodeOverlay {
             hud_camera_rect: [0, 0, 0, 0],
             bug_rect: [0, 0, 0, 0],
             builtins_rect: [0, 0, 0, 0],
+            builtin_search_rect: [0, 0, 0, 0],
             models_rect: [0, 0, 0, 0],
             parts_rect: [0, 0, 0, 0],
             view_mode_rect: [0, 0, 0, 0],
@@ -375,6 +380,9 @@ impl CodeOverlay {
             wireframe: false,
             log_viewer_open: false,
             builtin_docs_open: false,
+            builtin_docs_text: String::new(),
+            builtin_search_text: String::new(),
+            builtin_raw_styles: Vec::new(),
             log_has_error: false,
             log_retry_rect: [0, 0, 0, 0],
             log_high_retry_rect: [0, 0, 0, 0],
@@ -694,6 +702,20 @@ impl CodeOverlay {
 
     pub fn is_builtin_docs_open(&self) -> bool {
         self.builtin_docs_open
+    }
+
+    pub fn is_builtin_search_hit(&self, x: i32, y: i32) -> bool {
+        let [x0, y0, x1, y1] = self.builtin_search_rect;
+        self.builtin_docs_open
+            && x1 > x0
+            && x >= x0 - 16
+            && x <= x1 + 16
+            && y >= y0 - 16
+            && y <= y1 + 16
+    }
+
+    pub fn builtin_search_text(&self) -> &str {
+        &self.builtin_search_text
     }
 
     pub fn is_models_hit(&self, x: i32, y: i32) -> bool {
@@ -1207,14 +1229,58 @@ impl CodeOverlay {
     pub fn set_builtin_docs_viewer(&mut self, open: bool, formatted_text: String) {
         self.builtin_docs_open = open;
         self.log_viewer_open = open;
+        self.builtin_search_rect = [0, 0, 0, 0];
         if open {
             self.model_picker_open = false;
             self.log_has_error = false;
-            self.update_log_text(formatted_text);
+            self.builtin_docs_text = formatted_text;
+            self.builtin_search_text.clear();
+            self.refresh_builtin_docs_text();
             self.log_scroll_y = 0;
         }
         self.dirty = true;
         self.hud_dirty = true;
+    }
+
+    pub fn set_builtin_search(&mut self, query: String) {
+        if self.builtin_search_text == query {
+            return;
+        }
+        self.builtin_search_text = query;
+        self.refresh_builtin_docs_text();
+        self.log_scroll_y = 0;
+        self.dirty = true;
+    }
+
+    fn refresh_builtin_docs_text(&mut self) {
+        let query = self.builtin_search_text.trim().to_lowercase();
+        let filtered = if query.is_empty() {
+            self.builtin_docs_text.clone()
+        } else {
+            let matches: Vec<&str> = self
+                .builtin_docs_text
+                .lines()
+                .filter(|line| {
+                    line.trim_start().starts_with("fn ") && line.to_lowercase().contains(&query)
+                })
+                .collect();
+            let suffix = if matches.len() == 1 { "" } else { "es" };
+            let mut out = format!(
+                "# Builtin Functions — {} match{}\n\n```ulam\n",
+                matches.len(),
+                suffix
+            );
+            if matches.is_empty() {
+                out.push_str("// No matching builtins\n");
+            } else {
+                out.push_str(&matches.join("\n"));
+                out.push('\n');
+            }
+            out.push_str("```\n");
+            out
+        };
+        self.update_log_text(filtered.clone());
+        self.builtin_raw_styles = spans_to_styles(ulam::highlight::highlight_to_spans(&filtered));
     }
 
     pub fn update_log_text(&mut self, formatted_text: String) {
@@ -1446,6 +1512,7 @@ impl CodeOverlay {
         let mut hud_img = OverlaySurface::new(view_size);
         self.bug_rect = [0, 0, 0, 0];
         self.builtins_rect = [0, 0, 0, 0];
+        self.builtin_search_rect = [0, 0, 0, 0];
         self.models_rect = [0, 0, 0, 0];
         self.parts_rect = [0, 0, 0, 0];
         self.view_mode_rect = [0, 0, 0, 0];
@@ -2431,8 +2498,14 @@ impl CodeOverlay {
                 let selector_h = (line_height_px + 20).clamp(48, 84);
                 let selector_y1 = selector_y0 + selector_h;
                 let selector_label = if self.builtin_docs_open { "Built-in signatures".to_string() } else { format!("Model: {}", self.log_model_label) };
-                let selector_w = ((selector_label.chars().count() as i32 * approx_char_w) + 44)
-                    .clamp(180, (view_size.x as i32 - text_left - 24 - selector_h - 16).max(180));
+                let selector_w = if self.builtin_docs_open {
+                    240
+                } else {
+                    ((selector_label.chars().count() as i32 * approx_char_w) + 44).clamp(
+                        180,
+                        (view_size.x as i32 - text_left - 24 - selector_h - 16).max(180),
+                    )
+                };
                 let selector_x0 = text_left;
                 let selector_x1 = selector_x0 + selector_w;
                 let detail_x1 = view_size.x as i32 - 24;
@@ -2447,30 +2520,50 @@ impl CodeOverlay {
                 let log_top = selector_y1 + 16;
                 self.log_model_rect = if self.builtin_docs_open { [0, 0, 0, 0] } else { [selector_x0, selector_y0, selector_x1, selector_y1] };
 
-                // Word-wrap log text to panel width.
+                // Builtin signatures use the code viewer's glyph-width wrapper so
+                // punctuation-heavy declarations wrap to the actual font metrics.
                 let avail_w = (view_size.x as i32 - text_left - 24).max(120);
                 let max_chars = (avail_w / approx_char_w.max(1)).clamp(20, 200) as usize;
-                if self.log_wrapped_max_chars != max_chars {
-                    let wrapped = wrap_text_lines(&self.log_text, max_chars).join("\n");
-                    self.log_line_count = wrapped.lines().count() as i32;
-                    let wlen = wrapped.len();
-                    self.log_style = if wlen > 0 {
-                        vec![Attribute {
-                            range: 0..wlen,
-                            attribute: Style {
-                                color: rgb {
-                                    r: srgb_to_linear(222),
-                                    g: srgb_to_linear(230),
-                                    b: srgb_to_linear(240),
-                                },
-                                style: FontStyle::Normal,
+                let wrap_key = if self.builtin_docs_open {
+                    (avail_w as usize).wrapping_mul(256).wrapping_add(scale.num as usize)
+                } else {
+                    max_chars
+                };
+                if self.log_wrapped_max_chars != wrap_key {
+                    if self.builtin_docs_open {
+                        let scale_f = scale.num as f32 / scale.div.max(1) as f32;
+                        let face = &font[0];
+                        let (wrapped, styles, line_count, _) = wrap_source_with_styles_px(
+                            &self.log_text,
+                            &self.builtin_raw_styles,
+                            &[],
+                            |ch| {
+                                face.glyph_index(ch)
+                                    .and_then(|gid| face.glyph_hor_advance(gid))
+                                    .map(|advance| advance as f32 * scale_f)
+                                    .unwrap_or(approx_char_w as f32)
                             },
-                        }]
+                            avail_w as f32,
+                        );
+                        self.log_wrapped_text = wrapped;
+                        self.log_style = styles;
+                        self.log_line_count = line_count;
                     } else {
-                        Vec::new()
-                    };
-                    self.log_wrapped_text = wrapped;
-                    self.log_wrapped_max_chars = max_chars;
+                        let wrapped = wrap_text_lines(&self.log_text, max_chars).join("\n");
+                        self.log_line_count = wrapped.lines().count() as i32;
+                        let wlen = wrapped.len();
+                        self.log_style = if wlen > 0 {
+                            vec![Attribute {
+                                range: 0..wlen,
+                                attribute: Style {
+                                    color: rgb { r: srgb_to_linear(222), g: srgb_to_linear(230), b: srgb_to_linear(240) },
+                                    style: FontStyle::Normal,
+                                },
+                            }]
+                        } else { Vec::new() };
+                        self.log_wrapped_text = wrapped;
+                    }
+                    self.log_wrapped_max_chars = wrap_key;
                 }
 
                 img.commands.push(OverlayCommand::Text(QueuedText {
@@ -2515,6 +2608,28 @@ impl CodeOverlay {
                         a: 245,
                     },
                 );
+                if self.builtin_docs_open {
+                    let search_x0 = selector_x1 + 12;
+                    let search_x1 = (view_size.x as i32 - 24).max(search_x0 + 80);
+                    self.builtin_search_rect = [search_x0, selector_y0, search_x1, selector_y1];
+                    fill_rounded_rect(&mut img.as_mut(), search_x0, selector_y0, search_x1, selector_y1, selector_h / 2,
+                        rgba8 { r: 29, g: 36, b: 49, a: 250 });
+                    let display = if self.builtin_search_text.is_empty() {
+                        "Search builtins…"
+                    } else {
+                        &self.builtin_search_text
+                    };
+                    img.commands.push(OverlayCommand::Text(QueuedText {
+                        text: display.to_string(), style: Vec::new(), color: rgb {
+                            r: srgb_to_linear(if self.builtin_search_text.is_empty() { 145 } else { 235 }),
+                            g: srgb_to_linear(if self.builtin_search_text.is_empty() { 157 } else { 242 }),
+                            b: srgb_to_linear(if self.builtin_search_text.is_empty() { 174 } else { 255 }),
+                        }, scale,
+                        offset_px: [(search_x0 + 18) as f32, (selector_y0 + (selector_h - line_height_px).max(0) / 2) as f32],
+                        clip_rect: [search_x0 as f32, selector_y0 as f32, search_x1 as f32, selector_y1 as f32],
+                    }));
+                }
+
                 if !self.builtin_docs_open {
                     // Tool roundtrip count toggle pill (cycles 4/6/8/12).
                     if steps_x1 > steps_x0 + 20 {

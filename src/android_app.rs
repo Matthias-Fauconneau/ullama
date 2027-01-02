@@ -1435,6 +1435,7 @@ struct UllamaWidget {
     prompt_edit: ui::edit::Edit<'static, 'static>,
     prompt_focused: bool,
     rename_focused: bool,
+    builtin_search_focused: bool,
     rename_text: String,
     rename_edit: ui::edit::Edit<'static, 'static>,
     ime_height_px: i32,
@@ -3035,7 +3036,11 @@ impl Widget for UllamaWidget {
                         need_paint = true;
                     }
                     BackgroundEvent::PromptText(text) => {
-                        if self.rename_focused {
+                        if self.builtin_search_focused {
+                            if let Some(overlay) = self.overlay.as_mut() {
+                                overlay.set_builtin_search(text);
+                            }
+                        } else if self.rename_focused {
                             self.rename_edit.set_text(text.clone());
                             self.rename_text = text;
                             if let Some(overlay) = self.overlay.as_mut() {
@@ -3048,7 +3053,13 @@ impl Widget for UllamaWidget {
                         need_paint = true;
                     }
                     BackgroundEvent::PromptSubmit(text) => {
-                        if self.rename_focused {
+                        if self.builtin_search_focused {
+                            if let Some(overlay) = self.overlay.as_mut() {
+                                overlay.set_builtin_search(text);
+                            }
+                            self.builtin_search_focused = false;
+                            android_intent::hide_prompt_keyboard(&self.android_app);
+                        } else if self.rename_focused {
                             self.rename_edit.set_text(text.clone());
                             self.rename_text = text;
                             self.commit_model_rename();
@@ -3106,7 +3117,11 @@ impl Widget for UllamaWidget {
                             .overlay
                             .as_ref()
                             .is_some_and(CodeOverlay::is_log_viewer_open);
-                        if log_open {
+                        if self.builtin_search_focused {
+                            self.builtin_search_focused = false;
+                            android_intent::hide_prompt_keyboard(&self.android_app);
+                            need_paint = true;
+                        } else if log_open {
                             if let Some(overlay) = self.overlay.as_mut() {
                                 overlay.set_log_viewer(false, String::new());
                             }
@@ -3224,6 +3239,38 @@ impl Widget for UllamaWidget {
         if is_open != self.last_reported_drawer_open {
             self.last_reported_drawer_open = is_open;
             android_intent::set_drawer_open(&self.android_app, is_open);
+        }
+        if let Event::Key(ch) = event
+            && self.builtin_search_focused
+        {
+            match ch {
+                '\n' => {
+                    self.builtin_search_focused = false;
+                    android_intent::hide_prompt_keyboard(&self.android_app);
+                    return Ok(true);
+                }
+                '⎋' | '\x1b' => {
+                    self.builtin_search_focused = false;
+                    android_intent::hide_prompt_keyboard(&self.android_app);
+                    return Ok(true);
+                }
+                '\x08' | '\x7f' | '⌫' => {
+                    let query = self
+                        .overlay
+                        .as_ref()
+                        .map_or_else(String::new, |o| o.builtin_search_text().to_string());
+                    let next = query
+                        .chars()
+                        .take(query.chars().count().saturating_sub(1))
+                        .collect::<String>();
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_builtin_search(next.clone());
+                    }
+                    android_intent::sync_prompt_keyboard_text(&self.android_app, &next);
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            }
         }
         if let Event::Key(ch) = event
             && self.rename_focused
@@ -3614,9 +3661,25 @@ impl Widget for UllamaWidget {
             if is_open
                 && *state != 0
                 && let Some(overlay) = self.overlay.as_ref()
+                && overlay.is_builtin_search_hit(position.x, position.y)
+            {
+                self.builtin_search_focused = true;
+                android_intent::show_prompt_keyboard(
+                    &self.android_app,
+                    overlay.builtin_search_text(),
+                );
+                return Ok(true);
+            }
+            if is_open
+                && *state != 0
+                && let Some(overlay) = self.overlay.as_ref()
                 && overlay.is_builtins_hit(position.x, position.y)
             {
                 let next_open = !overlay.is_builtin_docs_open();
+                if !next_open && self.builtin_search_focused {
+                    self.builtin_search_focused = false;
+                    android_intent::hide_prompt_keyboard(&self.android_app);
+                }
                 let formatted = if next_open {
                     harness::format_builtin_docs(DocDetailLevel::Signatures)
                 } else {
@@ -4216,6 +4279,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 prompt_focused: false,
                 rename_focused: false,
+                builtin_search_focused: false,
                 rename_text: String::new(),
                 rename_edit: ui::edit::Edit::new(
                     ui::text::default_font(),
